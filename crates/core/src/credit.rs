@@ -409,7 +409,7 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     });
     let credited = without(resolve(vec![typing, answers, editing, terminal, testing, reading]), &pauses);
     let out = if v8 {
-        bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs, v12)
+        bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs, v12, own.as_deref())
     } else {
         credited
     };
@@ -604,6 +604,7 @@ fn bridged(
     evidence: &[(f64, Option<&str>)],
     reach: f64,
     v12: bool,
+    own: Option<&[Interval]>,
 ) -> Vec<Credit> {
     let mut by_project: BTreeMap<&str, Vec<Interval>> = BTreeMap::new();
     for c in &credited {
@@ -620,7 +621,8 @@ fn bridged(
         let running = union(turns.iter().filter(|t| t.project == Some(project) || (v12 && t.project.is_none())).map(|t| (t.from, t.until)).collect());
         let vouched = union(evidence.iter().filter(|x| x.1 == Some(project)).map(|x| (x.0 - reach, x.0 + reach)).collect());
         let gated = minus(&meet(&windows(|c| c == Class::Editor), &running), &vouched);
-        let blocked = union([minus(&running, &recent), gated].concat());
+        let refused = own.map_or(Vec::new(), |own| minus(&windows(|c| c == Class::Editor), own));
+        let blocked = union([minus(&running, &recent), gated, refused].concat());
         let anchored = |lo: f64, hi: f64| total_secs(&within(&active, lo, hi)) >= BRIDGE_ANCHOR_SECS;
         for w in union(list).windows(2) {
             let (lo, hi) = (w[0].1, w[1].0);

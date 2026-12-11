@@ -730,7 +730,7 @@ fn pinned_v14_events() -> Vec<Event> {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v14_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (14, "15a7a1a7eb702523b4c55740681084e364ed59a328ea14b8d53c1f79ec93aa17".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (14, "e2d180c5ae6dea5f005bceee2ca4b5c0c17801bc3c53bdc3e0bd841570912189".to_string()), "{out}");
 }
 
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
@@ -2017,4 +2017,11 @@ fn v14_changes_nothing_for_what_is_not_editing() {
     let events = with(outside_agent(0.0), vec![focus(1000.0, Class::Terminal, Some("o/r")), present_with(1060.0, &"f".repeat(15))]);
     let other = |c: Vec<Credit>| c.into_iter().filter(|c| c.class != CreditClass::Editing).collect::<Vec<_>>();
     assert_eq!(other(credit_v14(&events)), other(credit_v13(&events)));
+}
+
+#[test]
+fn v14_bridging_never_puts_back_editor_time_the_gate_refused() {
+    let events = with(scrolling(0.0, 10), vec![heartbeat(120.0, None, None), heartbeat(540.0, None, None)]);
+    assert_eq!(edit_secs(&credit_v14(&events), 0.0, 600.0), 420.0);
+    assert_eq!(secs_in(&credit_v14(&events), CreditClass::Bridge, 0.0, 600.0), 0.0);
 }

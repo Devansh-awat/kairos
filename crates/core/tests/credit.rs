@@ -1,6 +1,6 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
@@ -701,7 +701,7 @@ fn pinned_v12_events() -> Vec<Event> {
     events
 }
 
-// v13 shares its code with v8 to v12, and stored credit from them must not move.
+// v14 shares its code with v8 to v13, and stored credit from them must not move.
 #[test]
 fn credit_v11_stays_what_revision_11_stored() {
     let events = pinned_v10_events();
@@ -710,10 +710,27 @@ fn credit_v11_stays_what_revision_11_stored() {
 }
 
 #[test]
-fn stored_credit_is_pinned_to_the_revision() {
+fn credit_v13_stays_what_revision_13_stored() {
     let events = pinned_v12_events();
+    let out = format!("{:?}{:?}", Rule::V13.apply(&events), agent_turns(&events));
+    assert_eq!(blake3::hash(out.as_bytes()).to_hex().to_string(), "107e9baf5d36272f0ed5c3e0baabd498a9ac4055e868e04b5a31033cc73c0dc7", "{out}");
+}
+
+// pinned_v12_events plus what only v14 reads: an editor in front for ten minutes with mouse input only, and a heartbeat, a
+// key press and a save in other windows around it.
+fn pinned_v14_events() -> Vec<Event> {
+    let mut events = pinned_v12_events();
+    events.extend(scrolling(9000.0, 10));
+    events.extend([save(9100.0, "o/r"), keys_at(9500.0)]);
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+#[test]
+fn stored_credit_is_pinned_to_the_revision() {
+    let events = pinned_v14_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (13, "107e9baf5d36272f0ed5c3e0baabd498a9ac4055e868e04b5a31033cc73c0dc7".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (14, "15a7a1a7eb702523b4c55740681084e364ed59a328ea14b8d53c1f79ec93aa17".to_string()), "{out}");
 }
 
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
@@ -739,7 +756,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V13);
+    assert_eq!(Rule::CURRENT, Rule::V14);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));
@@ -1904,4 +1921,100 @@ fn v13_no_one_types_a_queued_prompt_after_it_was_sent() {
     assert_eq!(between(&credit_v13(&events)), 0.0);
     let after = |c: &[Credit]| secs_in(c, CreditClass::Typing, 1000.1, 1300.0);
     assert_eq!(after(&credit_v13(&events)), after(&credit_v12(&events)), "the next prompt's window is the same");
+}
+
+// o/r open in the editor from t0, the person nudging the mouse every second for `minutes` minutes: presence and input, no
+// key press, heartbeat or save.
+fn scrolling(t0: f64, minutes: u32) -> Vec<Event> {
+    let mut events = vec![focus(t0, Class::Editor, Some("o/r"))];
+    events.extend((1..=minutes).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &"f".repeat(15))));
+    events
+}
+
+fn keys_at(second: f64) -> Event {
+    ev(second + 60.0, None, Kind::Present { input: Some("f".repeat(15)), keys: Some("000000000000001".into()), injected: None })
+}
+
+fn heartbeat(ts: f64, ai_lines: Option<i64>, human_lines: Option<i64>) -> Event {
+    let kind = Kind::Heartbeat { at: ts, editor: Some("vscode".into()), language: None, category: None, path: Some("a.rs".into()), write: false, ai_lines, human_lines, cursor: None };
+    ev(ts, Some("o/r"), kind)
+}
+
+fn edit_secs(c: &[Credit], lo: f64, hi: f64) -> f64 {
+    secs_in(c, CreditClass::Editing, lo, hi)
+}
+
+fn with(mut events: Vec<Event>, more: Vec<Event>) -> Vec<Event> {
+    events.extend(more);
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+#[test]
+fn v14_an_editor_in_front_with_only_mouse_input_earns_no_editing() {
+    let events = scrolling(0.0, 10);
+    assert_eq!(edit_secs(&credit_v13(&events), 0.0, 600.0), 600.0);
+    assert_eq!(edit_secs(&credit_v14(&events), 0.0, 600.0), 0.0);
+    assert_eq!(Rule::parse("v14"), Some(Rule::V14));
+    assert_eq!(Rule::V14.name(), "credit_v14");
+    assert_eq!(Rule::V14.apply(&events), credit_v14(&events));
+}
+
+#[test]
+fn v14_a_heartbeat_vouches_for_two_minutes_either_side() {
+    let events = with(scrolling(0.0, 10), vec![heartbeat(300.0, None, None)]);
+    assert_eq!(edit_secs(&credit_v13(&events), 0.0, 600.0), 600.0);
+    assert_eq!(edit_secs(&credit_v14(&events), 0.0, 600.0), 240.0);
+    assert_eq!(edit_secs(&credit_v14(&events), 180.0, 420.0), 240.0);
+}
+
+#[test]
+fn v14_a_key_press_vouches_for_two_minutes_either_side() {
+    let events = with(scrolling(0.0, 10), vec![keys_at(300.0)]);
+    assert_eq!(edit_secs(&credit_v13(&events), 0.0, 600.0), 600.0);
+    assert_eq!(edit_secs(&credit_v14(&events), 0.0, 600.0), 240.0);
+    assert_eq!(edit_secs(&credit_v14(&events), 180.0, 420.0), 240.0);
+}
+
+#[test]
+fn v14_a_saved_file_vouches_for_two_minutes_either_side() {
+    let events = with(scrolling(0.0, 10), vec![ev(300.0, Some("o/r"), Kind::FileSave { count: 1, paths: vec!["a.rs".into()] })]);
+    assert_eq!(edit_secs(&credit_v13(&events), 0.0, 600.0), 600.0);
+    assert_eq!(edit_secs(&credit_v14(&events), 0.0, 600.0), 240.0);
+    assert_eq!(edit_secs(&credit_v14(&events), 180.0, 420.0), 240.0);
+}
+
+#[test]
+fn v14_an_agent_write_is_no_evidence_but_a_hand_typed_line_in_it_is() {
+    let agent = with(scrolling(0.0, 10), vec![heartbeat(300.0, Some(5), None), heartbeat(100.0, Some(5), Some(0))]);
+    assert_eq!(edit_secs(&credit_v13(&agent), 0.0, 600.0), 600.0);
+    assert_eq!(edit_secs(&credit_v14(&agent), 0.0, 600.0), 0.0);
+    let mixed = with(scrolling(0.0, 10), vec![heartbeat(300.0, Some(5), Some(2))]);
+    assert_eq!(edit_secs(&credit_v14(&mixed), 0.0, 600.0), 240.0);
+    let late = with(scrolling(0.0, 10), vec![ev(1500.0, Some("o/r"), Kind::Heartbeat { at: 300.0, editor: None, language: None, category: None, path: None, write: false, ai_lines: None, human_lines: None, cursor: None })]);
+    assert_eq!(edit_secs(&credit_v14(&late), 0.0, 600.0), 0.0, "a heartbeat queued for longer than the lag says nothing");
+}
+
+#[test]
+fn v14_evidence_from_another_project_still_counts() {
+    let events = with(scrolling(0.0, 10), vec![ev(300.0, Some("x/y"), Kind::FileSave { count: 1, paths: vec!["a.rs".into()] })]);
+    assert_eq!(edit_secs(&credit_v14(&events), 0.0, 600.0), 240.0);
+}
+
+#[test]
+fn v14_inside_a_running_turn_of_the_project_is_what_v13_gave() {
+    let mut events = with(scrolling(0.0, 10), vec![prompt(0.0, 20, false), agent_start(5.0), reply(660.0, 30)]);
+    assert_eq!(edit_secs(&credit_v13(&events), 0.0, 600.0), 0.0, "watching the agent");
+    assert_eq!(credit_v14(&events), credit_v13(&events));
+    events.push(save(300.0, "o/r"));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    assert_eq!(edit_secs(&credit_v13(&events), 0.0, 600.0), 240.0, "a save of their own vouches for two minutes either side");
+    assert_eq!(credit_v14(&events), credit_v13(&events));
+}
+
+#[test]
+fn v14_changes_nothing_for_what_is_not_editing() {
+    let events = with(outside_agent(0.0), vec![focus(1000.0, Class::Terminal, Some("o/r")), present_with(1060.0, &"f".repeat(15))]);
+    let other = |c: Vec<Credit>| c.into_iter().filter(|c| c.class != CreditClass::Editing).collect::<Vec<_>>();
+    assert_eq!(other(credit_v14(&events)), other(credit_v13(&events)));
 }

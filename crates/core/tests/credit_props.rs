@@ -932,6 +932,53 @@ fn credit_v13_never_panics_or_hangs() {
     }
 }
 
+// v14 keeps editing only near the person's own activity, so no seconds of work come from nowhere. Bridged gaps and trips are
+// left out: with an editing credit gone, a gap next to it can open or close, so they can move either way.
+#[test]
+fn credit_v14_never_credits_a_second_credit_v13_did_not() {
+    let mut lost = 0.0;
+    for p in [FULL, HOSTILE, PARENT] {
+        let r = run_cases("v14_subset_of_v13", 300, 400, p, |ev, _| {
+            let all = |c: Vec<Credit>| norm(c.into_iter().map(|c| (c.start, c.end)).collect());
+            let work = |c: Vec<Credit>| all(c.into_iter().filter(|c| !matches!(c.class, CreditClass::Bridge | CreditClass::Trip)).collect());
+            let (old, new) = (all(run(ev, Rule::V13)?), work(run(ev, Rule::V14)?));
+            let extra = measure(&minus(&new, &old));
+            if extra > 1e-6 {
+                return Err(format!("credit_v14 credits {extra} s credit_v13 did not"));
+            }
+            lost += measure(&minus(&work(run(ev, Rule::V13)?), &new));
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+    assert!(lost > 0.0, "the generator never makes v14 drop a second");
+}
+
+#[test]
+fn credit_v14_never_panics_or_hangs() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, Profile { hostile: true, wild: true, ..PARENT }] {
+        let r = run_cases("v14_never_panics", 300, 400, p, |ev, _| {
+            let mut ev = ev.to_vec();
+            for (i, e) in ev.iter_mut().enumerate() {
+                if let Kind::Present { keys, .. } = &mut e.kind {
+                    *keys = [Some("fffffffffffffff".to_string()), Some("zz".to_string()), Some(String::new()), None][i % 4].clone();
+                }
+            }
+            for c in run(&ev, Rule::V14)? {
+                if !(c.start.is_finite() && c.end.is_finite() && c.end > c.start) {
+                    return Err(format!("bad credit {c:?}"));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}
+
 #[test]
 fn the_generator_reaches_every_credit_path() {
     for rule in RULES {

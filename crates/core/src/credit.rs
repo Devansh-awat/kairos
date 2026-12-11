@@ -84,7 +84,7 @@ impl CreditClass {
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 13;
+pub const REVISION: i32 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -100,10 +100,11 @@ pub enum Rule {
     V11,
     V12,
     V13,
+    V14,
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V13;
+    pub const CURRENT: Rule = Rule::V14;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -119,6 +120,7 @@ impl Rule {
             Rule::V11 => "credit_v11",
             Rule::V12 => "credit_v12",
             Rule::V13 => "credit_v13",
+            Rule::V14 => "credit_v14",
         }
     }
 
@@ -136,6 +138,7 @@ impl Rule {
             "v11" => Some(Rule::V11),
             "v12" => Some(Rule::V12),
             "v13" => Some(Rule::V13),
+            "v14" => Some(Rule::V14),
             _ => None,
         }
     }
@@ -154,6 +157,7 @@ impl Rule {
             Rule::V11 => credit_v11(events),
             Rule::V12 => credit_v12(events),
             Rule::V13 => credit_v13(events),
+            Rule::V14 => credit_v14(events),
         }
     }
 }
@@ -275,7 +279,7 @@ pub fn credit_v6(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v6_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, false, false, false, false, false, false, false)
+    credit_with(events, params, false, false, false, false, false, false, false, false)
 }
 
 /// credit_v6 made causal, so credit at a time depends only on events shortly after it and a bounded time before: a turn
@@ -287,7 +291,7 @@ pub fn credit_v7(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v7_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, false, false, false, false, false, false)
+    credit_with(events, params, true, false, false, false, false, false, false, false)
 }
 
 /// credit_v7 with what proves the person edited by hand while an agent runs taken from their editor: a file it saved (the
@@ -302,7 +306,7 @@ pub fn credit_v8(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v8_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, false, false, false, false, false)
+    credit_with(events, params, true, true, false, false, false, false, false, false)
 }
 
 /// credit_v8 where an agent app window that shows many projects fits the prompts typed in it: one whose log says the person
@@ -313,7 +317,7 @@ pub fn credit_v9(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v9_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, false, false, false, false)
+    credit_with(events, params, true, true, true, false, false, false, false, false)
 }
 
 /// credit_v9 where watching the agent work earns nothing in a terminal or test window either: while a turn runs in the
@@ -324,7 +328,7 @@ pub fn credit_v10(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v10_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, false, false, false)
+    credit_with(events, params, true, true, true, true, false, false, false, false)
 }
 
 /// credit_v10 with the typing, answering and reading of an agent event that names no project labeled with the one its
@@ -336,7 +340,7 @@ pub fn credit_v11(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, false, false)
+    credit_with(events, params, true, true, true, true, true, false, false, false)
 }
 
 /// credit_v11 where an agent turn that names no project runs in every project, so an agent started outside the folder it
@@ -347,7 +351,7 @@ pub fn credit_v12(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v12_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, false)
+    credit_with(events, params, true, true, true, true, true, true, false, false)
 }
 
 /// credit_v12 where a prompt's typing window ends when the person sent it, not when the harness wrote it, for a harness whose
@@ -358,10 +362,21 @@ pub fn credit_v13(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v13_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true)
+    credit_with(events, params, true, true, true, true, true, true, true, false)
 }
 
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool) -> Vec<Credit> {
+/// credit_v13 where editing outside a running agent turn needs the person's own activity near it: an editor heartbeat
+/// (not an agent's write), a key press or a saved file, on this device within `edit_evidence_secs` of the second. An editor
+/// window in front with only mouse nudges earns nothing.
+pub fn credit_v14(events: &[Event]) -> Vec<Credit> {
+    credit_v14_with(events, &V6Params::default())
+}
+
+pub fn credit_v14_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
+    credit_with(events, params, true, true, true, true, true, true, true, true)
+}
+
+fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
@@ -383,7 +398,8 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &labels, &spans, &presence, &typed, params, v7), filled);
     let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10), filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
-    let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
+    let own = v14.then(|| own_activity(&ev, params.edit_evidence_secs));
+    let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12, own.as_deref());
     let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
     let testing = waited(of(CreditClass::Testing), &turns, &input, v10, in_project);
     let pauses = pause_windows(&ev, v7);
@@ -1048,12 +1064,42 @@ fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v
     out
 }
 
-fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, Option<&str>)], reach: f64, v7: bool, v12: bool) -> Vec<Credit> {
+/// Where the person was active on this device, `reach` either side: a heartbeat that wasn't an agent's write, a key press,
+/// a saved file.
+fn own_activity(ev: &[&Event], reach: f64) -> Vec<Interval> {
+    let mut at = Vec::new();
+    for e in ev {
+        match &e.kind {
+            Kind::Heartbeat { at: when, ai_lines, human_lines, .. } => {
+                let typed = human_lines.is_some_and(|n| n > 0);
+                if (e.ts - when).abs() <= HEARTBEAT_LAG_SECS && (typed || !ai_lines.is_some_and(|n| n > 0)) {
+                    at.push(*when);
+                }
+            }
+            Kind::Present { keys: Some(keys), .. } => {
+                if let Ok(bits) = u64::from_str_radix(keys, 16) {
+                    at.extend((0..PRESENT_SECS as u32).filter(|i| bits >> i & 1 == 1).map(|i| e.ts - PRESENT_SECS + f64::from(i)));
+                }
+            }
+            Kind::FileSave { .. } => at.push(e.ts),
+            _ => {}
+        }
+    }
+    union(at.into_iter().map(|t| (t - reach, t + reach)).collect())
+}
+
+fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, Option<&str>)], reach: f64, v7: bool, v12: bool, own: Option<&[Interval]>) -> Vec<Credit> {
     let busy = union(turns.iter().map(|t| (t.from, t.until)).collect());
+    let near = |list: Vec<Credit>| -> Vec<Credit> {
+        let Some(own) = own else { return list };
+        list.into_iter()
+            .flat_map(|c| within(own, c.start, c.end).into_iter().map(move |(start, end)| Credit { start, end, ..c.clone() }))
+            .collect()
+    };
     let mut out = Vec::new();
     for c in edits {
         if within(&busy, c.start, c.end).is_empty() {
-            out.push(c);
+            out.extend(near(vec![c]));
             continue;
         }
         let project = c.project.as_deref();
@@ -1074,7 +1120,7 @@ fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, O
                 .map(|x| (x.0 - reach, x.0 + reach))
                 .collect(),
         );
-        out.extend(without(vec![c.clone()], &running));
+        out.extend(near(without(vec![c.clone()], &running)));
         out.extend(meet(&running, &vouched).into_iter().map(|(start, end)| Credit { start, end, ..c.clone() }));
     }
     out

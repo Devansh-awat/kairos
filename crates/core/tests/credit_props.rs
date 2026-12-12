@@ -1025,3 +1025,33 @@ fn coverage(rule: Rule) {
     }
     assert!(gated > 0, "no case had editor time gated by an agent turn");
 }
+
+// Only a reply that follows another of its session with no prompt between loses its think budget, so on a log with at most one
+// reply per prompt credit_v14 is credit_v13. Editor windows are left out, since v14's editing gate moves their seconds.
+#[test]
+fn credit_v14_is_credit_v13_when_every_reply_follows_a_prompt() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, FULL] {
+        let r = run_cases("v14_is_v13", 300, 400, p, |ev, _| {
+            let mut quiet = std::collections::HashSet::new();
+            let mut ev = ev.to_vec();
+            ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            ev.retain(|e| match &e.kind {
+                Kind::Prompt { session, .. } => {
+                    quiet.remove(session.as_str());
+                    true
+                }
+                Kind::ReplyDone { session, .. } => quiet.insert(session.clone()),
+                Kind::Focus { class: Class::Editor, .. } => false,
+                _ => true,
+            });
+            let (old, new) = (run(&ev, Rule::V13)?, run(&ev, Rule::V14)?);
+            if old != new {
+                return Err(format!("credit_v14 {} credits, credit_v13 {}", new.len(), old.len()));
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}

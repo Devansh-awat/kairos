@@ -365,9 +365,12 @@ pub fn credit_v13_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
     credit_with(events, params, true, true, true, true, true, true, true, false)
 }
 
-/// credit_v13 where editing outside a running agent turn needs the person's own activity near it: an editor heartbeat
-/// (not an agent's write), a key press or a saved file, on this device within `edit_evidence_secs` of the second. An editor
-/// window in front with only mouse nudges earns nothing.
+/// credit_v13 with two changes. Editing outside a running agent turn needs the person's own activity near it: an editor
+/// heartbeat (not an agent's write), a key press or a saved file, on this device within `edit_evidence_secs` of the second,
+/// so an editor window in front with only mouse nudges earns nothing. And a reply gets THINK_SECS only when the person's
+/// prompt came before it: a reply that follows another of its session with no prompt between (an agent woken by a
+/// background command, answering again) earns the reading time of its words alone. Only the previous reply within
+/// TURN_MAX_SECS counts, so credit never depends on older events.
 pub fn credit_v14(events: &[Event]) -> Vec<Credit> {
     credit_v14_with(events, &V6Params::default())
 }
@@ -396,7 +399,7 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
     let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &labels, &spans, &input, &typed, params, v7, v13), filled);
     let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &labels, &spans, &presence, &typed, params, v7), filled);
-    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10), filled);
+    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10, v14), filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
     let own = v14.then(|| own_activity(&ev, params.edit_evidence_secs));
     let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12, own.as_deref());
@@ -811,30 +814,34 @@ struct Reply<'a> {
     app: Option<App>,
 }
 
-type Pending<'a> = (f64, usize, Option<&'a str>, Option<&'a str>, Option<App>);
+type Pending<'a> = (f64, usize, Option<&'a str>, Option<&'a str>, Option<App>, f64);
 
-fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, params: &V6Params, v7: bool, v10: bool) -> Vec<Reply<'a>> {
+fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, params: &V6Params, v7: bool, v10: bool, v14: bool) -> Vec<Reply<'a>> {
     let cap = if v10 { READ_MAX_SECS } else { f64::INFINITY };
     let mut pending: HashMap<&'a str, Pending<'a>> = HashMap::new();
     let mut app_of: HashMap<&'a str, Option<App>> = HashMap::new();
     let mut out = Vec::new();
-    let mut close = |session: &'a str, (from, reply_words, project, label, app): Pending<'a>, until: f64| {
+    let mut unprompted: HashMap<&'a str, f64> = HashMap::new();
+    let mut close = |session: &'a str, (from, reply_words, project, label, app, think): Pending<'a>, until: f64| {
         let until = until.min(from + params.read_expiry_secs);
-        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + params.think_secs).min(cap), project, label, app });
+        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + think).min(cap), project, label, app });
     };
     for (i, e) in ev.iter().enumerate() {
         match &e.kind {
             Kind::ReplyDone { session, reply_words, .. } => {
                 let app = app_of.get(session.as_str()).copied().flatten();
-                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), labels[i], app)) {
+                let woken = v14 && unprompted.insert(session, e.ts).is_some_and(|before| e.ts - before <= params.turn_max_secs);
+                let think = if woken { 0.0 } else { params.think_secs };
+                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), labels[i], app, think)) {
                     close(session, old, e.ts);
                 }
             }
             Kind::Prompt { session, .. } => {
                 app_of.insert(session, typed_app(typed, e));
-                if let Some((from, words, project, label, app)) = pending.remove(session.as_str()) {
+                unprompted.remove(session.as_str());
+                if let Some((from, words, project, label, app, think)) = pending.remove(session.as_str()) {
                     let project = if v7 { project } else { project.or(e.project.as_deref()) };
-                    close(session, (from, words, project, if v7 { label } else { project }, app), e.ts);
+                    close(session, (from, words, project, if v7 { label } else { project }, app, think), e.ts);
                 }
             }
             _ => {}
@@ -859,8 +866,9 @@ fn reading_credits_v6<'a>(
     params: &V6Params,
     v7: bool,
     v10: bool,
+    v14: bool,
 ) -> Labeled<'a> {
-    let replies = replies(ev, labels, typed, params, v7, v10);
+    let replies = replies(ev, labels, typed, params, v7, v10, v14);
     let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
     let mut next = 0;
     let mut live: Vec<usize> = Vec::new();

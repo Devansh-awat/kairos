@@ -717,11 +717,12 @@ fn credit_v13_stays_what_revision_13_stored() {
 }
 
 // pinned_v12_events plus what only v14 reads: an editor in front for ten minutes with mouse input only, and a heartbeat, a
-// key press and a save in other windows around it.
+// key press and a save in other windows around it, then an agent that answers again with no prompt between.
 fn pinned_v14_events() -> Vec<Event> {
     let mut events = pinned_v12_events();
     events.extend(scrolling(9000.0, 10));
     events.extend([save(9100.0, "o/r"), keys_at(9500.0)]);
+    events.extend(woken_again(11000.0, 100));
     events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     events
 }
@@ -730,7 +731,7 @@ fn pinned_v14_events() -> Vec<Event> {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v14_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (14, "e2d180c5ae6dea5f005bceee2ca4b5c0c17801bc3c53bdc3e0bd841570912189".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (14, "74e2d1d6f40c8c065f6fda28b549197be18d8ee1fcbb1f143ef1d0abd89cf63b".to_string()), "{out}");
 }
 
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
@@ -1950,6 +1951,17 @@ fn with(mut events: Vec<Event>, more: Vec<Event>) -> Vec<Event> {
     events
 }
 
+// An agent terminal in front from `t0` with the person present each minute for twenty minutes. A prompt at t0 + 100, the agent's
+// reply of 20 words at t0 + 200, and its answer to a background command at t0 + 400 with `words` words, with no prompt between.
+fn woken_again(t0: f64, words: usize) -> Vec<Event> {
+    let mut events = vec![focus(t0, Class::AgentTerminal, Some("o/r"))];
+    events.extend((1..=20).map(|m| present(t0 + 60.0 * f64::from(m))));
+    events.extend([prompt_in(t0 + 100.0, "w", Some("o/r")), start_in(t0 + 105.0, "w", Some("o/r")), reply_of(t0 + 200.0, "w", Some("o/r"), 20)]);
+    events.extend([start_in(t0 + 390.0, "w", Some("o/r")), reply_of(t0 + 400.0, "w", Some("o/r"), words)]);
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
 #[test]
 fn v14_an_editor_in_front_with_only_mouse_input_earns_no_editing() {
     let events = scrolling(0.0, 10);
@@ -2024,4 +2036,49 @@ fn v14_bridging_never_puts_back_editor_time_the_gate_refused() {
     let events = with(scrolling(0.0, 10), vec![heartbeat(120.0, None, None), heartbeat(540.0, None, None)]);
     assert_eq!(edit_secs(&credit_v14(&events), 0.0, 600.0), 420.0);
     assert_eq!(secs_in(&credit_v14(&events), CreditClass::Bridge, 0.0, 600.0), 0.0);
+}
+
+#[test]
+fn v14_a_reply_after_a_wake_up_earns_its_words_and_no_think_budget() {
+    let events = woken_again(0.0, 230);
+    let reading = |c: &[Credit], lo: f64, hi: f64| secs_in(c, CreditClass::Reading, lo, hi);
+    let (old, new) = (credit_v13(&events), credit_v14(&events));
+    assert_eq!(reading(&old, 400.0, 1e9), 60.0 + 120.0, "v13: a minute of reading and a think budget for the answer to the wake-up");
+    assert_eq!(reading(&new, 400.0, 1e9), 60.0, "v14: the minute of reading only");
+    assert_eq!(reading(&new, 0.0, 400.0), reading(&old, 0.0, 400.0), "the reply to the prompt keeps its budget");
+    assert_eq!(Rule::parse("v14"), Some(Rule::V14));
+    assert_eq!(Rule::V14.name(), "credit_v14");
+    assert_eq!(Rule::V14.apply(&events), new);
+}
+
+#[test]
+fn v14_each_wake_up_in_a_row_earns_words_only_and_a_new_prompt_starts_over() {
+    let mut events = woken_again(0.0, 0);
+    events.extend([reply_of(500.0, "w", Some("o/r"), 0), reply_of(600.0, "w", Some("o/r"), 0)]);
+    events.extend([prompt_in(700.0, "w", Some("o/r")), reply_of(800.0, "w", Some("o/r"), 0)]);
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let (old, new) = (credit_v13(&events), credit_v14(&events));
+    let reading = |c: &[Credit], lo: f64, hi: f64| secs_in(c, CreditClass::Reading, lo, hi);
+    assert_eq!(reading(&old, 400.0, 600.0), 200.0, "v13: each wake-up is read until the next reply");
+    assert_eq!(reading(&new, 400.0, 600.0), 0.0);
+    assert_eq!(reading(&new, 800.0, 1e9), reading(&old, 800.0, 1e9), "the reply to the next prompt has its budget again");
+    assert!(reading(&new, 800.0, 1e9) > 0.0);
+}
+
+#[test]
+fn v14_sessions_keep_their_own_budgets_and_a_reply_long_after_the_last_one_keeps_it() {
+    let mut events = woken_again(0.0, 0);
+    events.push(reply_of(401.0, "other", Some("o/r"), 0));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let from_401 = |c: &[Credit]| secs_in(c, CreditClass::Reading, 401.0, 1e9);
+    assert_eq!(from_401(&credit_v14(&events)), 120.0, "the wake-up gets nothing, the first reply of the other session its think budget");
+    assert!(from_401(&credit_v13(&events)) > 120.0);
+
+    let late = TURN_MAX_SECS + 100.0;
+    let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r")), prompt_in(10.0, "w", Some("o/r")), reply_of(20.0, "w", Some("o/r"), 0), reply_of(20.0 + late, "w", Some("o/r"), 0)];
+    events.extend((1..).map(|m| 60.0 * f64::from(m)).take_while(|t| *t < late + 300.0).map(present));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let after = |c: &[Credit]| secs_in(c, CreditClass::Reading, 20.0 + late, 1e9);
+    assert_eq!(after(&credit_v14(&events)), after(&credit_v13(&events)));
+    assert!(after(&credit_v14(&events)) > 0.0);
 }

@@ -8,6 +8,7 @@ pub mod copilot;
 pub mod copilot_cli;
 pub mod cursor;
 pub mod freebuff;
+pub mod fx;
 pub mod gemini;
 pub mod hermes;
 pub mod opencode;
@@ -80,6 +81,7 @@ pub fn all() -> Vec<Box<dyn Source>> {
         Box::new(hermes::Hermes::new(hermes::default_roots())),
         Box::new(amp::Amp::with_plugin(amp::default_dir(), amp::installed_cli())),
         Box::new(freebuff::Freebuff::new(freebuff::default_roots())),
+        Box::new(fx::Fx::new(fx::default_roots())),
     ]
 }
 

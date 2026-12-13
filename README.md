@@ -26,7 +26,7 @@ Kairos splits every session into **focus time** (you actually working) and **age
 ## Features
 
 - **Focus time vs. agent time**: counts prompting, reading replies, editing code, terminal, and testing separately from unattended agent runs.
-- **Works with your AI tools**: reads session logs from Claude Code, Codex, Cursor, GitHub Copilot, Antigravity, Gemini CLI, Cline, Roo Code, Kilo, opencode, T3 Code, Amp, Freebuff, Qwen Code, Pi, and Hermes Agent, plus any editor or terminal.
+- **Works with your AI tools**: reads session logs from Claude Code, Codex, Cursor, GitHub Copilot, Antigravity, Gemini CLI, Cline, Roo Code, Kilo, opencode, T3 Code, Amp, Freebuff, Qwen Code, Pi, Hermes Agent, and fx, plus any editor or terminal.
 
 > [!TIP]
 > **Already using Hackatime/WakaTime?** You don't need to switch, Editor heartbeats pass through Kairos and get forwarded right back to Hackatime (or wherever they went before) so you can use both just fine!

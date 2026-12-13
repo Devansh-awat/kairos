@@ -44,7 +44,7 @@ const RUNTIMES: &[&str] = &[
     "node", "nodejs", "deno", "bun", "python", "python3", "pythonw", "py", "pypy", "pypy3", "java", "javaw", "dotnet",
     "ruby", "php", "perl", "lua", "luajit", "love", "dart", "julia", "rscript", "electron",
 ];
-const AGENT_CLIS: &[&str] = &["claude", "codex", "opencode", "agy", "gemini", "qwen", "kilo", "copilot", "pi", "hermes", "amp", "freebuff"];
+const AGENT_CLIS: &[&str] = &["claude", "codex", "opencode", "agy", "gemini", "qwen", "kilo", "copilot", "pi", "hermes", "amp", "freebuff", "fx"];
 const EDITORS: &[&str] = &[
     "code", "code-oss", "vscode", "codium", "vscodium", "cursor", "windsurf", "zed", "zeditor",
     "zed-editor", "dev.zed.zed", "nvim", "neovide", "vim", "gvim", "nano", "helix", "hx", "emacs",
@@ -214,10 +214,10 @@ fn is_agent_app(name: &str, wclass: &str) -> bool {
 
 pub fn is_agent_title(title: &str) -> bool {
     let lower = title.to_lowercase();
-    // Pi titles its terminal "π - <folder>"; "pi" and "amp" are inside too many words to look for.
+    // Pi titles its terminal "π - <folder>"; "pi", "amp" and "fx" are inside too many words to look for.
     title.starts_with(|c: char| c == '✳' || ('\u{2800}'..='\u{28ff}').contains(&c))
         || title.starts_with("π - ")
-        || AGENT_CLIS.iter().filter(|n| !matches!(**n, "pi" | "amp")).any(|n| lower.contains(n))
+        || AGENT_CLIS.iter().filter(|n| !matches!(**n, "pi" | "amp" | "fx")).any(|n| lower.contains(n))
 }
 
 /// An editor by its executable or window class alone (a JetBrains IDE started through java needs its command line too).
@@ -339,6 +339,10 @@ fn is_agent_cli<P: Procs>(p: &P, pid: u32) -> bool {
     if (name == "opencode" || comm == "opencode") && p.cmdline(pid).iter().skip(1).take(3).any(|a| a == "--service") {
         return false;
     }
+    // A JSON viewer is called fx too; Vercel's fx has a folder of its own.
+    if name == "fx" || comm == "fx" {
+        return kairos_core::sources::fx::home().is_some_and(|h| h.is_dir());
+    }
     if AGENT_CLIS.contains(&comm.as_str()) || AGENT_CLIS.contains(&name.as_str()) {
         return true;
     }
@@ -354,7 +358,7 @@ fn is_agent_cli<P: Procs>(p: &P, pid: u32) -> bool {
                 || a.ends_with("/hermes_cli/tui_dist/entry.js")
                 || Path::new(&a)
                     .file_stem()
-                    .is_some_and(|n| AGENT_CLIS.iter().any(|c| n == *c))
+                    .is_some_and(|n| n != "fx" && AGENT_CLIS.iter().any(|c| n == *c))
         })
 }
 
@@ -815,6 +819,20 @@ mod tests {
             let f = Fake::new(&[(10, 1, "kitty"), (12, 10, "bash"), (13, 12, cli)]);
             assert_eq!(class_of(&f, 10, ""), Class::AgentTerminal, "{cli}");
         }
+    }
+
+    #[test]
+    fn fx_counts_only_with_its_folder() {
+        let home = std::env::temp_dir().join(format!("kairos-fx-home-{}", std::process::id()));
+        let f = Fake::new(&[(10, 1, "kitty"), (12, 10, "bash"), (13, 12, "fx")]);
+        std::env::set_var("FX_HOME", &home);
+        assert_ne!(class_of(&f, 10, ""), Class::AgentTerminal, "a JSON viewer");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(class_of(&f, 10, ""), Class::AgentTerminal);
+        std::fs::remove_dir_all(&home).unwrap();
+        let npm = Fake::new(&[(10, 1, "kitty"), (12, 10, "bash"), (13, 12, "node")]).args(13, &["node", "/usr/local/bin/fx", "data.json"]);
+        assert_ne!(class_of(&npm, 10, ""), Class::AgentTerminal);
+        assert!(!is_agent_title("fx data.json") && !is_agent_title("firefox"));
     }
 
     #[test]

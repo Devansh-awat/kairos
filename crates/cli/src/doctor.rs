@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use kairos_core::sources::{claude, codex, freebuff, opencode};
+use kairos_core::sources::{claude, codex, freebuff, fx, opencode};
 use kairos_core::upload::{self, State};
 use kairos_core::{account, exclude, paths, update, wakatime, wakatime_cli};
 use reqwest::blocking::Client;
@@ -234,6 +234,7 @@ pub fn doctor() -> Result<()> {
     row("Codex", found(codex::default_roots(), Path::is_dir));
     row("opencode", found(vec![opencode::default_db()], Path::is_file));
     row("Freebuff", found(freebuff::default_roots(), Path::is_dir));
+    row("fx", found(fx::default_roots(), Path::is_dir));
     row(
         "server",
         match http.get(format!("{server}/healthz")).send() {

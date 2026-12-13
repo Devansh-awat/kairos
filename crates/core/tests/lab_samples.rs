@@ -5,6 +5,7 @@ use std::process::Command;
 use kairos_core::sources::claude::Claude;
 use kairos_core::sources::codex::Codex;
 use kairos_core::sources::freebuff::Freebuff;
+use kairos_core::sources::fx::Fx;
 use kairos_core::sources::opencode::OpenCode;
 use kairos_core::sources::Source;
 use serde_json::{json, Value};
@@ -34,6 +35,7 @@ fn source(harness: &str, store: &Path) -> Option<Box<dyn Source>> {
         "codex" => Box::new(Codex::new(vec![store.join(".codex/sessions")])),
         "opencode" => Box::new(OpenCode::new(store.join(".local/share/opencode/opencode.db"))),
         "freebuff" => Box::new(Freebuff::new(vec![store.join(".config/manicode")])),
+        "fx" => Box::new(Fx::new(vec![store.join(".fx/sessions/v2")])),
         _ => return None,
     })
 }

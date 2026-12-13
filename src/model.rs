@@ -186,6 +186,20 @@ fn plan(state: &Mutex<State>, lane: Option<usize>, main: bool, answered: &[Strin
     }
 }
 
+/// fx sends the prompts typed while a turn works in place of the request it was waiting on. Once the last one queued behind
+/// the armed turn is in, the reply goes on with that one's script, as for a harness that takes them between steps.
+fn steered(state: &Mutex<State>, lane: Option<usize>, newest: &str) {
+    let mut s = state.lock().unwrap();
+    let Some(lane) = lane else { return };
+    let Some(lead) = s.lanes[lane].turn else { return };
+    let turns = &s.lanes[lane].scenario.turns;
+    let end = lead + turns[lead + 1..].iter().take_while(|t| t.queued).count();
+    if end > lead && newest.contains(turns[end].prompt) {
+        s.lanes[lane].said[lead] = true;
+        s.lanes[lane].turn = Some(end);
+    }
+}
+
 /// What the person side of a request said last, whatever the API: a subagent's conversation ends on the task its parent
 /// gave it, and a harness that forks the parent's history for it puts that task after the parent's own prompt.
 fn newest_user(body: &Value) -> String {
@@ -601,11 +615,12 @@ fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &str) -
     let text = |t: &str| (json!({ "role": "assistant", "content": t }), "stop");
     let planned = if !tools.is_empty() && is_child(state, lane, newest) {
         child_plan(state, lane, &answered)
-    } else if newest.starts_with("<background-result") {
-        // OpenCode hands a subagent's result to the model as one more message once it is done, which would add words to
-        // the turn's reply whenever Kairos reads the turn late enough to include it.
+    } else if newest.starts_with("<background-result") || newest.starts_with("Subagent report (") {
+        // OpenCode and fx hand a subagent's result to the model as one more message once it is done, which would add words
+        // to the turn's reply whenever Kairos reads the turn late enough to include it.
         Plan::Say(String::new())
     } else {
+        steered(state, lane, newest);
         plan(state, lane, !tools.is_empty(), &answered)
     };
     let (note, (delta, finish)) = match planned {

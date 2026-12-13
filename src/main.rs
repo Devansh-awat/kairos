@@ -489,7 +489,10 @@ fn check_session(
         let done = of("reply_done");
         differ(&mut problems, n, "reply_done count", &json!(done.len()), json!(usize::from(!steered || i == end)));
         if let Some(d) = done.first() {
-            differ(&mut problems, n, "reply_done.reply_words", &d["reply_words"], json!(want.reply_words));
+            // A subagent's report that reaches fx before its turn ends joins the turn, and the model has nothing to add to
+            // it, so fx shows "Done." of its own. One that comes later starts a turn of its own.
+            let joined = h.id == "fx" && turn.acts.iter().any(|a| matches!(a, Act::Spawn { .. })) && d["reply_words"] == json!(want.reply_words + 1);
+            differ(&mut problems, n, "reply_done.reply_words", &d["reply_words"], json!(want.reply_words + usize::from(joined)));
             differ(&mut problems, n, "reply_done.tools", &d["tools"], json!(tools));
             differ(&mut problems, n, "reply_done.files_changed", &d["files_changed"], json!(want.files));
             if let Some(pressed) = esc.get(i).copied().flatten() {

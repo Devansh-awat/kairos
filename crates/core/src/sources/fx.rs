@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -28,7 +29,7 @@ pub fn default_roots() -> Vec<PathBuf> {
     home().map(|h| h.join("sessions").join("v2")).into_iter().collect()
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Default, Clone, Copy, PartialEq)]
 enum Host {
     /// The fx terminal, where what the person typed is an `input_accepted` line.
     App,
@@ -68,6 +69,8 @@ struct Log {
     model: Option<String>,
     version: Option<String>,
     accepted: VecDeque<(u64, f64)>,
+    // Input ids that gave a prompt: a turn fx writes again from its start delivers its message again.
+    delivered: VecDeque<u64>,
     held: Option<Held>,
     open: bool,
     armed: bool,
@@ -77,6 +80,10 @@ struct Log {
     continued: bool,
     // When the second Esc came. fx writes what the turn was running after it, and the turn ends here.
     cancel: Option<f64>,
+    // When fx dropped the open turn as superseded. A turn it writes again at once starts with the same message, which
+    // `last_text` keys.
+    superseded: Option<f64>,
+    last_text: u64,
     last_ts: f64,
     reply_words: usize,
     tools: usize,
@@ -84,8 +91,8 @@ struct Log {
     calls: HashMap<String, Call>,
     // A turn continued after a restart repeats the calls it had made.
     counted: HashSet<String>,
-    // Commands still running after their call came back, by the id fx gave them.
-    running: HashMap<String, (String, Option<String>)>,
+    // Commands still running after their call came back, by the id fx gave them, and whether they printed yet.
+    running: HashMap<String, (String, Option<String>, bool)>,
 }
 
 fn ms(e: &Value) -> Option<f64> {
@@ -98,7 +105,37 @@ fn args(d: &Value) -> Value {
 
 fn version_in(text: &str) -> Option<String> {
     let v = text.lines().find_map(|l| l.trim().strip_prefix("fx_version:"))?.trim();
-    (!v.is_empty() && v.len() <= 40).then(|| v.to_string())
+    let shaped = v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+    (shaped && v.len() <= 40).then(|| v.to_string())
+}
+
+// `/sandbox setup` sends a prompt of fx's own as the person's (core/runner/runner.zig).
+const SANDBOX_SETUP: &str = "Help me choose where fx runs remote shell commands: the Vercel team and project of fx's remote runner.\nCurrent settings:";
+
+// What the person wrote of a message. fx's ACP puts the text of each file attached to it after a `File: <uri>` line
+// (acp/prompt.zig), and what follows the first is left out, typed or not.
+fn typed(text: &str, host: Host) -> &str {
+    if text.starts_with(SANDBOX_SETUP) {
+        return "/sandbox setup";
+    }
+    if host != Host::Acp {
+        return text;
+    }
+    let mut at = 0;
+    for l in text.split_inclusive('\n') {
+        let uri = l.strip_prefix("File: ").map(str::trim_end);
+        if uri.is_some_and(|u| u.contains(':') && !u.contains(char::is_whitespace)) {
+            return &text[..at];
+        }
+        at += l.len();
+    }
+    text
+}
+
+fn text_key(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 // What a question shows: each question and its options' labels and descriptions.
@@ -155,10 +192,19 @@ impl Log {
     }
 
     fn set(&mut self, e: &Value) {
-        if e.get("key").and_then(Value::as_str) == Some("prefs") {
-            if let Some(m) = e.pointer("/value/model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
-                self.model = Some(m.to_string());
+        match e.get("key").and_then(Value::as_str) {
+            Some("prefs") => {
+                if let Some(m) = e.pointer("/value/model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+                    self.model = Some(m.to_string());
+                }
             }
+            // The session's folder moved.
+            Some("workspace") => {
+                if let Some(w) = e.get("value").and_then(Value::as_str).filter(|w| !w.is_empty()) {
+                    self.cwd = Some(PathBuf::from(w));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -197,7 +243,9 @@ impl Log {
             self.files.clear();
         }
         self.last_ts = h.ts;
-        let (words, pasted) = prompt_stats(&h.text);
+        self.last_text = text_key(&h.text);
+        let text = typed(&h.text, self.host);
+        let (words, pasted) = prompt_stats(text);
         out.push(Found {
             ts: h.ts,
             cwd: self.cwd.clone(),
@@ -206,11 +254,11 @@ impl Log {
                 pasted,
                 model: self.model.clone(),
                 session: self.session.clone(),
-                shape: Some(prompt_shape(&h.text)),
+                shape: Some(prompt_shape(text)),
                 version: self.version.as_ref().or(version).cloned(),
                 via: None,
                 permissions: None,
-                text_hash: prompt_hash(&self.session, &h.text),
+                text_hash: prompt_hash(&self.session, text),
                 sent: sent.filter(|s| *s < h.ts),
             },
         });
@@ -221,16 +269,24 @@ impl Log {
     // subagent) with an `author` item, or a turn it repeats after a restart with `turn_continued`.
     fn settle(&mut self, e: &Value, version: Option<&String>, out: &mut Vec<Found>) {
         let Some(h) = self.held.take() else { return };
+        let again = self.superseded.take().is_some_and(|t| h.ts - t < 1.0) && !h.steering && text_key(&h.text) == self.last_text;
         let kind = e.get("kind").and_then(Value::as_str);
         let item = e.get("type").and_then(Value::as_str);
         if kind == Some("input_delivered") {
             // ACP queues a message sent while a turn runs the same way (acp/server.zig).
-            if self.host != Host::Other {
-                let id = e.get("id").and_then(Value::as_u64);
+            let id = e.get("id").and_then(Value::as_u64);
+            if self.host != Host::Other && !id.is_some_and(|i| self.delivered.contains(&i)) {
+                if let Some(i) = id {
+                    if self.delivered.len() >= 64 {
+                        self.delivered.pop_front();
+                    }
+                    self.delivered.push_back(i);
+                }
                 let sent = self.accepted.iter().find(|(i, _)| Some(*i) == id).map(|(_, ts)| *ts);
                 self.prompt(h, sent, version, out);
             }
-        } else if self.host == Host::Acp && !self.continued && !(kind == Some("item") && item == Some("author")) {
+        } else if self.host == Host::Acp && !h.steering && !again && !self.continued && !(kind == Some("item") && item == Some("author")) {
+            // A message steered in without an input id is fx's own: a nudge, a hook's, a notice, a subagent's report.
             self.prompt(h, None, version, out);
         }
     }
@@ -281,7 +337,7 @@ impl Log {
         if let Some(f) = d.get("committed_file_presentation").filter(|_| ok) {
             let n = |k: &str| f.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
             if let (Some(path), Some(added), Some(removed)) = (f.get("path").and_then(Value::as_str), n("additions"), n("deletions")) {
-                if self.open && added + removed > 0 {
+                if self.open && (added > 0 || removed > 0) {
                     self.files.insert(path.to_string());
                 }
                 work::edit(ts, self.cwd.as_deref(), &self.session, path, (added, removed), out);
@@ -292,30 +348,30 @@ impl Log {
                 let Some(r) = result_json(log, d) else { return };
                 if r.get("state").and_then(Value::as_str) == Some("running") {
                     if let Some(x) = r.get("session_id").or_else(|| r.get("execution_id")).and_then(Value::as_str) {
-                        self.running.insert(x.to_string(), (command.clone(), dir.clone()));
+                        self.running.insert(x.to_string(), (command.clone(), dir.clone(), printed(&r)));
                     }
                 }
-                self.commits(&command, dir.as_deref(), &r, ts, out);
+                self.commits(&command, dir.as_deref(), &r, false, ts, out);
             }
             Some(Call::Interact(x)) => {
                 let Some(r) = result_json(log, d) else { return };
-                let Some((command, dir)) = self.running.get(&x).cloned() else { return };
+                let Some((command, dir, before)) = self.running.get(&x).cloned() else { return };
                 if r.get("state").and_then(Value::as_str) != Some("running") {
                     self.running.remove(&x);
+                } else if let Some(run) = self.running.get_mut(&x) {
+                    run.2 |= printed(&r);
                 }
-                self.commits(&command, dir.as_deref(), &r, ts, out);
+                self.commits(&command, dir.as_deref(), &r, before, ts, out);
             }
             Some(Call::Ask { asked, shown, labels }) if ok => {
-                // `[{"question":…,"answer":"Blue"}]`: a picked option is a click, an answer of their own is typed.
-                let answers = result_json(log, d);
-                let answer_words = answers
-                    .iter()
-                    .filter_map(Value::as_array)
-                    .flatten()
-                    .filter_map(|a| a.get("answer").and_then(Value::as_str))
-                    .filter(|a| !labels.iter().any(|l| l == a))
-                    .map(words)
-                    .sum();
+                // `[{"question":…,"answer":"Blue"}]`: a picked option is a click, an answer of their own is typed. Any
+                // other result (cancelled, sent to the parent agent, no one to ask) is no answer.
+                let r = result_json(log, d);
+                let answers: Vec<&str> = r.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.get("answer").and_then(Value::as_str)).collect();
+                if answers.is_empty() {
+                    return;
+                }
+                let answer_words = answers.into_iter().filter(|a| !labels.iter().any(|l| l.trim() == a.trim())).map(words).sum();
                 out.push(Found {
                     ts,
                     cwd: self.cwd.clone(),
@@ -326,18 +382,24 @@ impl Log {
         }
     }
 
-    fn commits(&self, command: &str, dir: Option<&str>, r: &Value, ts: f64, out: &mut Vec<Found>) {
+    // `printed`: the command printed something in an earlier part of its output.
+    fn commits(&self, command: &str, dir: Option<&str>, r: &Value, printed: bool, ts: f64, out: &mut Vec<Found>) {
         if r.get("error").is_some() {
             return;
         }
         let output = r.get("output_delta").and_then(Value::as_str).unwrap_or("");
-        let failed = r.get("exit_code").and_then(Value::as_i64).is_some_and(|c| c != 0);
-        let running = r.get("state").and_then(Value::as_str) == Some("running");
-        if output.trim().is_empty() && (failed || running) {
+        // A commit that printed nothing (`git commit -q`) only counts from a command that ran to its end and printed
+        // nothing at all. One stopped or lost has `stopped`/`lost`, and no exit code.
+        let done = r.get("state").and_then(Value::as_str) == Some("completed") && r.get("exit_code").and_then(Value::as_i64) == Some(0);
+        if output.trim().is_empty() && (!done || printed) {
             return;
         }
         work::commits(ts, self.dir(dir).as_deref(), &self.session, command, output, out);
     }
+}
+
+fn printed(r: &Value) -> bool {
+    r.get("output_delta").and_then(Value::as_str).is_some_and(|o| !o.trim().is_empty())
 }
 
 fn blob(log: &Path, hash: &str) -> Option<Value> {
@@ -451,6 +513,7 @@ fn feed(t: &mut Log, log: &Path, e: &Value, version: &mut Option<String>, out: &
                 }
                 "tool_result" => t.result(log, d, ts, out),
                 "turn_yielded" => t.yielded = true,
+                "superseded" => t.superseded = Some(ts),
                 "turn_continued" => (t.yielded, t.continued) = (false, true),
                 _ => {}
             }
@@ -466,9 +529,25 @@ pub struct Fx {
     version: Option<String>,
 }
 
+// A session's log is `<root>/<id>/log.jsonl`. fx builds a new one in `.tmp` and moves a deleted one to `.trash`, where
+// the same lines would be read again.
+fn list(root: &Path, files: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let log = e.path().join("log.jsonl");
+        if !e.file_name().to_string_lossy().starts_with('.') && log.is_file() {
+            files.push(log);
+        }
+    }
+}
+
+fn wants(root: &Path, p: &Path) -> bool {
+    let dir = p.parent().filter(|d| d.parent() == Some(root));
+    p.file_name().is_some_and(|n| n == "log.jsonl") && dir.and_then(Path::file_name).is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+}
+
 impl Fx {
     pub fn new(roots: Vec<PathBuf>) -> Fx {
-        Fx { tail: Tail::new(roots, "jsonl", |p| p.file_name().map_or(true, |n| n != "log.jsonl")), logs: HashMap::new(), version: None }
+        Fx { tail: Tail::with(roots, list, wants), logs: HashMap::new(), version: None }
     }
 }
 
@@ -512,6 +591,8 @@ impl Source for Fx {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn feed_all(lines: &[&str], log: &Path) -> Vec<Found> {
@@ -950,6 +1031,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn commits_and_answers_only_from_what_happened() {
+        let mut seq = 0u64;
+        let mut line = |mut v: Value| {
+            seq += 1;
+            v["seq"] = seq.into();
+            v["ts"] = (1797200000000 + seq * 1000).into();
+            v.to_string()
+        };
+        let call = |id: &str, tool: &str, args: Value| json!({"kind":"item","type":"tool_call","data":{"call_id":id,"tool_name":tool,"arguments_json":args.to_string()}});
+        let result = |id: &str, tool: &str, preview: &str| json!({"kind":"item","type":"tool_result","data":{"call_id":id,"tool_name":tool,"status":"success","preview":preview}});
+        let ask = json!({"questions":[{"question":"Which color?","options":[{"label":" Blue "},{"label":"Red"}]}]});
+        let lines: Vec<String> = [
+            json!({"kind":"session_created","id":"c","workspace":"/w/p","host":"app"}),
+            json!({"kind":"turn_started"}),
+            json!({"kind":"item","type":"user","data":{"text":"commit it"}}),
+            json!({"kind":"input_delivered","id":2}),
+            // Stopped before it got to the commit.
+            call("a", "shell", json!({"action":"run","command":"sleep 40; git commit -m x"})),
+            result("a", "shell", r#"{"session_id":"shell-1","state":"running","output_delta":""}"#),
+            call("b", "shell", json!({"action":"stop","session_id":"shell-1"})),
+            result("b", "shell", r#"{"session_id":"shell-1","state":"stopped","signal":15,"output_delta":""}"#),
+            // Committed in its first part, then ran on and printed nothing more.
+            call("c", "shell", json!({"action":"run","command":"git commit -m y && sleep 60"})),
+            result("c", "shell", r#"{"session_id":"shell-2","state":"running","output_delta":"[main abc1234] y\n"}"#),
+            call("d", "shell", json!({"action":"interact","session_id":"shell-2"})),
+            result("d", "shell", r#"{"session_id":"shell-2","state":"completed","exit_code":0,"output_delta":""}"#),
+            call("e", "shell", json!({"action":"run","command":"git commit -qm z"})),
+            result("e", "shell", r#"{"state":"completed","exit_code":0,"output_delta":""}"#),
+            // fx shows a label trimmed; a cancelled question gives no answer.
+            call("q1", "ask_user_question", ask.clone()),
+            result("q1", "ask_user_question", r#"[{"question":"Which color?","answer":"Blue"}]"#),
+            call("q2", "ask_user_question", ask),
+            result("q2", "ask_user_question", "(user cancelled the question)"),
+            json!({"kind":"turn_committed"}),
+        ]
+        .into_iter()
+        .map(&mut line)
+        .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(summary(&run(&lines)), ["prompt 2", "start", "commit abc1234", "commit -", "answered 4 shown 0 typed", "done 0 words 7 tools 0 files"]);
+    }
+
+    #[test]
+    fn what_fx_writes_itself_is_no_prompt() {
+        let file = "fix this\nFile: file:///w/p/a.rs\nfn main() {}\nmore of the file";
+        let lines: Vec<String> = [
+            json!({"seq":1,"ts":1797200000000u64,"kind":"session_created","id":"acp1","workspace":"/w/p","host":"acp"}),
+            json!({"seq":2,"ts":1797200000000u64,"kind":"turn_started"}),
+            json!({"seq":3,"ts":1797200000010u64,"kind":"item","type":"user","data":{"text":file}}),
+            json!({"seq":4,"ts":1797200000500u64,"kind":"item","type":"steering","data":{"text":"<fx_recovery_prompt>\nSummarize what you just did.\n</fx_recovery_prompt>"}}),
+            json!({"seq":5,"ts":1797200000600u64,"kind":"item","type":"assistant","data":{"text":"Fixed it."}}),
+            // A turn fx drops as superseded and writes again at once.
+            json!({"seq":6,"ts":1797200001000u64,"kind":"item","type":"superseded","data":{}}),
+            json!({"seq":7,"ts":1797200001000u64,"kind":"turn_interrupted","reason":"failed"}),
+            json!({"seq":8,"ts":1797200001000u64,"kind":"turn_started"}),
+            json!({"seq":9,"ts":1797200001000u64,"kind":"item","type":"user","data":{"text":file}}),
+            json!({"seq":10,"ts":1797200001000u64,"kind":"item","type":"assistant","data":{"text":"Fixed it."}}),
+            json!({"seq":11,"ts":1797200001000u64,"kind":"turn_committed"}),
+            json!({"seq":12,"ts":1797200009000u64,"kind":"set","key":"workspace","value":"/w/moved"}),
+            json!({"seq":13,"ts":1797200009000u64,"kind":"turn_started"}),
+            json!({"seq":14,"ts":1797200009000u64,"kind":"item","type":"user","data":{"text":format!("{SANDBOX_SETUP}\n- team: not set")}}),
+            json!({"seq":15,"ts":1797200009500u64,"kind":"turn_committed"}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let out = run(&lines);
+        assert_eq!(summary(&out), ["prompt 2", "done 2 words 0 tools 0 files", "prompt 2", "done 0 words 0 tools 0 files"]);
+        assert_eq!(out[2].cwd.as_deref(), Some(Path::new("/w/moved")));
+    }
+
+    #[test]
+    fn a_turn_fx_writes_again_keeps_its_one_prompt() {
+        let lines = [
+            r#"{"seq":1,"ts":1797200000000,"kind":"session_created","id":"app1","workspace":"/w/p","host":"app"}"#,
+            r#"{"seq":2,"ts":1797200000000,"kind":"input_accepted","id":2}"#,
+            r#"{"seq":3,"ts":1797200000001,"kind":"turn_started"}"#,
+            r#"{"seq":4,"ts":1797200000001,"kind":"item","type":"user","data":{"text":"make it faster"}}"#,
+            r#"{"seq":5,"ts":1797200000001,"kind":"input_delivered","id":2}"#,
+            r#"{"seq":6,"ts":1797200009000,"kind":"item","type":"assistant","data":{"text":"Done."}}"#,
+            r#"{"seq":7,"ts":1797200009000,"kind":"item","type":"superseded","data":{}}"#,
+            r#"{"seq":8,"ts":1797200009000,"kind":"turn_interrupted","reason":"failed"}"#,
+            r#"{"seq":9,"ts":1797200009000,"kind":"turn_started"}"#,
+            r#"{"seq":10,"ts":1797200009000,"kind":"item","type":"user","data":{"text":"make it faster"}}"#,
+            r#"{"seq":11,"ts":1797200009000,"kind":"input_delivered","id":2}"#,
+            r#"{"seq":12,"ts":1797200009000,"kind":"item","type":"assistant","data":{"text":"Done."}}"#,
+            r#"{"seq":13,"ts":1797200009000,"kind":"turn_committed"}"#,
+            // The person sends the same words again.
+            r#"{"seq":14,"ts":1797200020000,"kind":"input_accepted","id":14}"#,
+            r#"{"seq":15,"ts":1797200020001,"kind":"turn_started"}"#,
+            r#"{"seq":16,"ts":1797200020001,"kind":"item","type":"user","data":{"text":"make it faster"}}"#,
+            r#"{"seq":17,"ts":1797200020001,"kind":"input_delivered","id":14}"#,
+            r#"{"seq":18,"ts":1797200021000,"kind":"turn_committed"}"#,
+        ];
+        assert_eq!(
+            summary(&run(&lines)),
+            ["prompt 3 sent 1ms before", "done 1 words 0 tools 0 files", "prompt 3 sent 1ms before", "done 0 words 0 tools 0 files"]
+        );
+    }
+
     // What fx writes when it restarts for an upgrade mid-turn (session_adapter.zig `markYielded`, session_manager `repair`):
     // the turn goes on in the new process and repeats its message.
     #[test]
@@ -1022,6 +1205,11 @@ mod tests {
         std::fs::write(&log, &body).unwrap();
         std::fs::write(root.join("index.jsonl"), format!("{{\"id\":\"xy0E8-mqFzuv\"}}\n{}\n", TERMINAL[slow + 2])).unwrap();
         std::fs::write(root.join("other/log.jsonl"), format!("{{\"kind\":\"note\"}}\n{}\n{}\n", TERMINAL[slow + 2], TERMINAL[slow + 3])).unwrap();
+        // fx builds a new session in `.tmp` and moves a deleted one to `.trash`.
+        for copy in [".tmp/0f1e2d3c/log.jsonl", ".trash/xy0E8-mqFzuv/log.jsonl"] {
+            std::fs::create_dir_all(root.join(copy).parent().unwrap()).unwrap();
+            std::fs::write(root.join(copy), &body).unwrap();
+        }
         let out = again.poll();
         assert_eq!(summary(&out), ["prompt 4 sent 1ms before", "done 0 words 0 tools 0 files"]);
         match &out[0].kind {

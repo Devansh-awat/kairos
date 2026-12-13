@@ -830,6 +830,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         assert_eq!(class_of(&f, 10, ""), Class::AgentTerminal);
         std::fs::remove_dir_all(&home).unwrap();
+        std::env::remove_var("FX_HOME");
         let npm = Fake::new(&[(10, 1, "kitty"), (12, 10, "bash"), (13, 12, "node")]).args(13, &["node", "/usr/local/bin/fx", "data.json"]);
         assert_ne!(class_of(&npm, 10, ""), Class::AgentTerminal);
         assert!(!is_agent_title("fx data.json") && !is_agent_title("firefox"));

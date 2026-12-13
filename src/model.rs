@@ -247,7 +247,15 @@ fn spawn_args(tool: &Value, task: &str) -> Value {
             args[*n] = value;
         }
     }
+    // fx's tool does several things and names which first.
+    if takes(props, "action", "message") {
+        args["action"] = json!("message");
+    }
     args
+}
+
+fn takes(props: &Value, key: &str, value: &str) -> bool {
+    props[key]["enum"].as_array().is_some_and(|e| e.iter().any(|v| v == value))
 }
 
 fn names(tools: &[Value]) -> Vec<String> {
@@ -558,6 +566,10 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
         if key(tool, &[name]).is_some() {
             args[name] = value;
         }
+    }
+    // fx's shell runs, follows or stops a command.
+    if takes(&tool["parameters"]["properties"], "action", "run") {
+        args["action"] = json!("run");
     }
     Some((tool["name"].clone(), args))
 }

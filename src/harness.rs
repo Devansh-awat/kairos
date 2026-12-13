@@ -29,6 +29,8 @@ pub enum Source {
     Github(&'static str),
     /// Google's update server, which only hands out its newest build.
     Antigravity,
+    /// A server with `latest.txt` and `v<version>/<bin>-<os>-<arch>.tar.gz`, as Rust names systems (fx.sh).
+    Releases(&'static str),
 }
 
 pub struct Harness {
@@ -271,6 +273,26 @@ pub const ALL: &[Harness] = &[
         steers: false,
         prepare: freebuff,
     },
+    Harness {
+        id: "fx",
+        source: Source::Releases("https://releases.fx.sh"),
+        bin: "fx",
+        stores: &[".fx/sessions"],
+        state: &[".fx"],
+        first_run: &[],
+        // The footer under its prompt box, with the permission mode and the model.
+        ready: &["full access · test-model"],
+        during: &[],
+        marks_since: None,
+        writes_esc: true,
+        // It names its version after a session's first reply.
+        writes_version: false,
+        counts_writes: true,
+        reads_first: false,
+        renames_calls: false,
+        steers: true,
+        prepare: fx,
+    },
 ];
 
 const ANTIGRAVITY: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
@@ -409,6 +431,22 @@ fn freebuff(home: &Path, _project: &Path, model_url: &str, _version: &str) -> Re
     Ok(Launch { args: Vec::new(), resume: vec!["--continue".to_string()], env: vars(&[("LAB_KEY", "fb-key-7Qz3x")]), after: Vec::new(), archive: false })
 }
 
+fn fx(home: &Path, _project: &Path, model_url: &str, _version: &str) -> Result<Launch> {
+    let dir = home.join(".fx");
+    fs::create_dir_all(&dir)?;
+    // A connection of the person's own needs no sign-in.
+    let lab = json!({
+        "protocol": "openai-chat-completions", "base_url": format!("{model_url}/v1"), "auth": { "type": "none" },
+        "model_metadata": { "test-model": { "context_window": 128000, "max_output_tokens": 4096, "supports_tool_use": true } }
+    });
+    let settings = json!({
+        "provider": "lab", "providers": { "lab": lab }, "models": { "lab": "test-model" },
+        "permission_mode": "full-access", "session_titles": false
+    });
+    fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&settings)?)?;
+    Ok(Launch { args: Vec::new(), resume: vec!["-c".to_string()], env: vars(&[("FX_AUTO_UPGRADE", "0")]), after: Vec::new(), archive: false })
+}
+
 fn antigravity(_home: &Path, _project: &Path, model_url: &str, _version: &str) -> Result<Launch> {
     // Its enterprise gateway mode talks chat completions to any server, with no Google sign-in.
     let env = [
@@ -498,6 +536,8 @@ impl Harness {
             }
             (Source::Github(repo), _) => newest_release(repo, major)?,
             (Source::Antigravity, _) => antigravity_manifest()?["version"].as_str().unwrap_or_default().to_string(),
+            (Source::Releases(base), None) => output(Command::new("curl").args(["-fsSL", "--retry", "3", &format!("{base}/latest.txt")]))?.trim_start_matches('v').to_string(),
+            (Source::Releases(_), Some(_)) => bail!("{} only names its newest version", self.id),
         };
         if version.is_empty() {
             bail!("could not find the newest {} for {want:?}", self.id);
@@ -511,7 +551,7 @@ impl Harness {
         let dir = tools.join(format!("{}-{version}", self.id));
         let bin = match self.source {
             Source::Npm(_) => dir.join("node_modules").join(".bin").join(if cfg!(windows) { format!("{}.cmd", self.bin) } else { self.bin.to_string() }),
-            Source::Github(_) | Source::Antigravity => dir.join(if cfg!(windows) { format!("{}.exe", self.bin) } else { self.bin.to_string() }),
+            Source::Github(_) | Source::Antigravity | Source::Releases(_) => dir.join(if cfg!(windows) { format!("{}.exe", self.bin) } else { self.bin.to_string() }),
         };
         if bin.exists() {
             return Ok((bin, version));
@@ -533,6 +573,13 @@ impl Harness {
                 output(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(dir.join(&asset)).arg(&url)).with_context(|| url.clone())?;
                 output(Command::new("tar").arg("-xf").arg(dir.join(&asset)).arg("-C").arg(&dir))?;
                 fs::remove_file(dir.join(&asset))?;
+            }
+            Source::Releases(base) => {
+                let url = format!("{base}/v{version}/{}-{OS}-{ARCH}.tar.gz", self.bin);
+                let archive = dir.join("release.tar.gz");
+                output(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&archive).arg(&url)).with_context(|| url.clone())?;
+                output(Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&dir))?;
+                fs::remove_file(&archive)?;
             }
             Source::Antigravity => {
                 let manifest = antigravity_manifest()?;

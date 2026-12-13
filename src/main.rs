@@ -905,6 +905,10 @@ fn run() -> Result<bool> {
         println!("SKIP {} {} {}: OpenCode 1.x never finishes a turn on Windows here (BUGS #111)", h.id, args.version, args.scenario);
         return Ok(true);
     }
+    if cfg!(windows) && h.id == "fx" {
+        println!("SKIP fx {} {}: no Windows build", args.version, args.scenario);
+        return Ok(true);
+    }
     if args.scenario == "two" {
         return two::run(h, &args);
     }

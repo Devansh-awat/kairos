@@ -25,6 +25,7 @@ pi latest
 qwen-code latest
 gemini-cli latest
 freebuff latest
+fx latest
 claude-code latest two
 codex latest two
 opencode 1.x two
@@ -33,10 +34,12 @@ antigravity latest two
 pi latest two
 qwen-code latest two
 gemini-cli latest two
+fx latest two
 claude-code latest tmux
 codex latest tmux
 opencode 2.x tmux
 antigravity latest tmux
+fx latest tmux
 claude-code latest vscode
 opencode 2.x vscode
 codex latest vscode
@@ -52,3 +55,5 @@ claude-code latest subagent
 codex latest subagent
 opencode 2.x subagent
 codex latest queued
+fx latest queued
+fx latest subagent

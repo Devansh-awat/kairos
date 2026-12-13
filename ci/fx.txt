@@ -1,5 +1,0 @@
-fx latest
-fx latest two
-fx latest tmux
-fx latest queued
-fx latest subagent

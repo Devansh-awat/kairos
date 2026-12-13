@@ -75,6 +75,8 @@ struct Log {
     // `turn_continued` and repeats its message.
     yielded: bool,
     continued: bool,
+    // When the second Esc came. fx writes what the turn was running after it, and the turn ends here.
+    cancel: Option<f64>,
     last_ts: f64,
     reply_words: usize,
     tools: usize,
@@ -161,6 +163,7 @@ impl Log {
     }
 
     fn close(&mut self, ts: f64, out: &mut Vec<Found>) {
+        let ts = self.cancel.take().map_or(ts, |c| c.min(ts));
         if !self.open {
             return;
         }
@@ -183,7 +186,7 @@ impl Log {
         if h.text.trim().is_empty() && !h.image {
             return;
         }
-        if !(h.steering && self.open) {
+        if !(h.steering && self.open && self.cancel.is_none()) {
             let last = self.last_ts;
             self.close(last.min(h.ts), out);
             self.open = true;
@@ -273,6 +276,8 @@ impl Log {
             self.counted.insert(id.to_string());
         }
         let ok = d.get("status").and_then(Value::as_str) == Some("success");
+        // fx writes a finished call's lines with its next step, so the result says when the call ended.
+        let ts = d.get("created_at_ms").and_then(Value::as_f64).map(|t| t / 1000.0).filter(|t| *t <= ts).unwrap_or(ts);
         if let Some(f) = d.get("committed_file_presentation").filter(|_| ok) {
             let n = |k: &str| f.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
             if let (Some(path), Some(added), Some(removed)) = (f.get("path").and_then(Value::as_str), n("additions"), n("deletions")) {
@@ -391,10 +396,11 @@ fn feed(t: &mut Log, log: &Path, e: &Value, version: &mut Option<String>, out: &
             t.accepted.retain(|(i, _)| Some(*i) != id);
         }
         "turn_started" => t.continued = false,
-        // The second Esc. The turn's end comes once what it was running has stopped, and nothing goes on with it after.
         "turn_cancelling" => {
             t.yielded = false;
-            t.close(ts, out);
+            if t.open {
+                t.cancel = Some(ts);
+            }
         }
         // After a crash fx only notices at the next launch; the turn ended with the last thing it wrote.
         "turn_interrupted" if !t.yielded && e.get("reason").and_then(Value::as_str) == Some("crash") => {
@@ -439,6 +445,7 @@ fn feed(t: &mut Log, log: &Path, e: &Value, version: &mut Option<String>, out: &
                     }
                     if t.armed {
                         t.armed = false;
+                        let ts = t.cancel.map_or(ts, |c| c.min(ts));
                         out.push(Found { ts, cwd: t.cwd.clone(), kind: Kind::AgentStart { session: t.session.clone() } });
                     }
                 }
@@ -871,10 +878,11 @@ mod tests {
                 "done 2 words 1 tools 0 files",
                 "prompt 4 sent 1ms before",
                 "start",
-                "done 0 words 0 tools 0 files",
+                "done 0 words 1 tools 0 files",
             ]
         );
         let out = run(&lines);
+        assert!(matches!(out.last().unwrap().kind, Kind::ReplyDone { .. }) && out.last().unwrap().ts == 1797123155.763);
         assert!(matches!(out[2].kind, Kind::Answered { asked, .. } if asked == 1797123096.443));
         // An answer typed into the question's Other field is the text itself.
         let typed: Vec<String> = lines.iter().map(|l| l.replace(r#"answer\":\"Red\""#, r#"answer\":\"Make it dark green\""#)).collect();
@@ -895,6 +903,28 @@ mod tests {
         std::fs::write(dir.join("blobs/928b933f6e18f4aa962db0d0635647ed73212a367b720078202b54fef6ad17f9"), blob.to_string()).unwrap();
         assert_eq!(summary(&feed_all(&lines, &log)), ["prompt 4 sent 1ms before", "start", "commit 23bb5e4", "done 6 words 1 tools 0 files"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_turn_keeps_the_edit_fx_writes_after_the_esc() {
+        // From the lab: the edit ended at .100, and fx wrote its lines only once Esc was pressed three seconds later.
+        let lines = [
+            r#"{"seq":1,"ts":1797125952018,"kind":"session_created","id":"Q-PnwquYOkIb","workspace":"/home/u/proj","host":"app"}"#,
+            r#"{"seq":2,"ts":1797125947011,"kind":"set","key":"prefs","value":{"model":"test-model"}}"#,
+            r#"{"seq":217,"ts":1797126079096,"kind":"input_accepted","id":217}"#,
+            r#"{"seq":218,"ts":1797126079097,"kind":"turn_started"}"#,
+            r#"{"seq":219,"ts":1797126079097,"kind":"item","type":"user","data":{"text":"now say hi instead of hello everywhere"}}"#,
+            r#"{"seq":220,"ts":1797126079097,"kind":"input_delivered","id":217}"#,
+            r#"{"seq":225,"ts":1797126080099,"kind":"item","type":"tool_running","data":{"call_id":"call_lab_9_0","tool_name":"edit_file","arguments_json":"{\"new_string\":\"    return \\\"hi \\\" + name\",\"old_string\":\"    return \\\"hello \\\" + name\",\"path\":\"/home/u/proj/hello.py\"}"}}"#,
+            r#"{"seq":227,"ts":1797126083712,"kind":"turn_cancelling"}"#,
+            r#"{"seq":228,"ts":1797126083716,"kind":"item","type":"tool_call","data":{"call_id":"call_lab_9_0","tool_name":"edit_file","arguments_json":"{\"new_string\":\"    return \\\"hi \\\" + name\",\"old_string\":\"    return \\\"hello \\\" + name\",\"path\":\"/home/u/proj/hello.py\"}"}}"#,
+            r#"{"seq":229,"ts":1797126083716,"kind":"item","type":"tool_result","data":{"call_id":"call_lab_9_0","tool_name":"edit_file","status":"success","committed_file_presentation":{"path":"/home/u/proj/hello.py","kind":"edited","additions":1,"deletions":1},"created_at_ms":1797126080100}}"#,
+            r#"{"seq":234,"ts":1797126083722,"kind":"turn_interrupted","reason":"cancel"}"#,
+        ];
+        let out = run(&lines);
+        assert_eq!(summary(&out), ["prompt 7 sent 1ms before", "start", "edit /home/u/proj/hello.py +1 -1", "done 0 words 1 tools 1 files"]);
+        assert_eq!(out[2].ts, 1797126080.1);
+        assert_eq!(out[3].ts, 1797126083.712);
     }
 
     #[test]

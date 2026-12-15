@@ -796,7 +796,7 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     let clicked = page.ax_click(&["button"], "Choose project")?;
     let opened = clicked && wait(page, "textbox", "Project name", 10)?;
     log += &format!("Choose project clicked {clicked}, the dialog is open: {opened}\n");
-    if !opened || OS != "macos" {
+    if !opened || !matches!(OS, "macos" | "windows") {
         return Ok(log);
     }
     page.ax_click(&["textbox"], "Project name")?;
@@ -810,16 +810,24 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
             let _ = fs::write(run.join("windows-add.txt"), o.stdout);
         }
     }
-    mac_ax(&run.join("ax-panel.txt"), "");
-    person.go_to_folder()?;
-    sleep(Duration::from_secs(2));
-    mac_ax(&run.join("ax-goto.txt"), "");
-    person.type_text(&folder.to_string_lossy())?;
-    sleep(Duration::from_secs(1));
-    person.enter()?;
-    sleep(Duration::from_secs(2));
-    person.enter()?;
-    sleep(Duration::from_secs(3));
+    if OS == "windows" {
+        // The folder picker is the system's: it takes a path in its name field, and Enter picks that folder.
+        person.type_text(&folder.to_string_lossy())?;
+        sleep(Duration::from_secs(1));
+        person.enter()?;
+        sleep(Duration::from_secs(3));
+    } else {
+        mac_ax(&run.join("ax-panel.txt"), "");
+        person.go_to_folder()?;
+        sleep(Duration::from_secs(2));
+        mac_ax(&run.join("ax-goto.txt"), "");
+        person.type_text(&folder.to_string_lossy())?;
+        sleep(Duration::from_secs(1));
+        person.enter()?;
+        sleep(Duration::from_secs(2));
+        person.enter()?;
+        sleep(Duration::from_secs(3));
+    }
     ax_lines(page, &run.join("ax-folder.txt"));
     let create = page.ax_click(&["button"], "Create project")?;
     log += &format!("Add clicked {add}, Create project clicked {create}\n");

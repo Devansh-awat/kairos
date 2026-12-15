@@ -1462,6 +1462,7 @@ pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
                 | Kind::Reader { .. }
                 | Kind::Blocked { .. }
                 | Kind::Exclusions { .. }
+                | Kind::Frame { .. }
         )
     };
     let times: Vec<f64> = ev.iter().filter(|e| !about_the_device(&e.kind)).map(|e| e.ts).collect();

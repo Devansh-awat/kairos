@@ -48,6 +48,8 @@ fn bodies() -> Vec<String> {
         r#""kind":"blocked","folder":"documents","blocked":true"#,
         r#""kind":"blocked","folder":"somewhere_new","blocked":false"#,
         r#""kind":"exclusions","count":2"#,
+        r#""kind":"frame","app":"blender","change":0.125,"hash":"abcd""#,
+        r#""kind":"frame","app":"krita""#,
         r#""kind":"prompt","words":12,"pasted":false,"session":"s1","shape":{"lines":2,"marked":{"pastes":1,"words":40},"new_metric":7},"via":"codex_app","permissions":"something_new","text_hash":"ab""#,
         r#""kind":"focus","class":"editor","app":"claude_desktop","testing":"localhost""#,
         r#""kind":"focus","class":"spreadsheet","app":"new_app","testing":"new_testing""#,

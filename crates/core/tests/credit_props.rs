@@ -758,7 +758,7 @@ fn facts_about_projects_and_commits_do_not_change_credit() {
 }
 
 #[test]
-fn testing_labels_and_exclusion_counts_do_not_change_credit() {
+fn testing_labels_exclusion_counts_and_frames_do_not_change_credit() {
     use kairos_core::event::Testing;
     for (rule, p) in RULES.into_iter().flat_map(|r| [FULL, HOSTILE].map(|p| (r, p))) {
         let run = |ev: &[Event]| run(ev, rule);
@@ -782,10 +782,13 @@ fn testing_labels_and_exclusion_counts_do_not_change_credit() {
                     more.push(Event::new(ts, project.clone(), Kind::Focus { class: Class::Testing, app: *app, testing: Some(Testing::Runtime) }));
                 }
                 more.push(Event::new(rng.range(lo, hi), None, Kind::Exclusions { count: rng.below(4) as u32 }));
+                let project = sorted.get(rng.below(sorted.len().max(1))).and_then(|e| e.project.clone());
+                let hash = (rng.below(2) == 0).then(|| "ab".repeat(32));
+                more.push(Event::new(rng.range(lo, hi), project, Kind::Frame { app: "blender".into(), change: Some(0.5), hash }));
             }
             more.sort_by(|a, b| a.ts.total_cmp(&b.ts));
             if base != run(&more)? {
-                return Err(format!("testing labels or exclusion counts changed the credit:\n{}", describe(&more)));
+                return Err(format!("testing labels, exclusion counts or frames changed the credit:\n{}", describe(&more)));
             }
             Ok(())
         });

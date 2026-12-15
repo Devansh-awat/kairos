@@ -377,6 +377,17 @@ pub enum Kind {
     Exclusions {
         count: u32,
     },
+    /// A picture kairosd took of a making app's window in front (Experimental, never credited). `app` is the entry of
+    /// the frames list it matched. `change` is the share of the picture that differs from the last one of the same
+    /// window, none for the first. `hash` is the blake3 of the picture kept on the device, none when nothing changed and
+    /// no picture was kept.
+    Frame {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -427,6 +438,7 @@ impl Kind {
             Kind::Reader { .. } => "reader",
             Kind::Blocked { .. } => "blocked",
             Kind::Exclusions { .. } => "exclusions",
+            Kind::Frame { .. } => "frame",
             Kind::Unknown => "unknown",
         }
     }

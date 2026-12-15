@@ -114,6 +114,58 @@ pub fn cookie(h: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
+/// Work that takes at least this many milliseconds is logged as slow, with its name, ids and counts and never anything a person
+/// wrote. KAIROS_SLOW_MS changes it (1000 without it, 0 logs everything, "off" nothing).
+pub fn slow_ms() -> Option<f64> {
+    static LINE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *LINE.get_or_init(|| match std::env::var("KAIROS_SLOW_MS") {
+        Ok(v) if v.eq_ignore_ascii_case("off") => None,
+        Ok(v) => Some(v.trim().parse().unwrap_or(1000.0)),
+        Err(_) => Some(1000.0),
+    })
+}
+
+/// The milliseconds since `started` when that is slow, for a call site to log with its own ids and counts.
+pub fn slow_since(started: std::time::Instant) -> Option<f64> {
+    let line = slow_ms()?;
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    (ms >= line).then_some(ms)
+}
+
+/// Names the steps of one operation and how long each took, for a slow-operation line (`verify=1.2 insert=40.1`).
+pub struct Phases {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    marks: Vec<(&'static str, f64)>,
+}
+
+impl Phases {
+    pub fn new() -> Phases {
+        let now = std::time::Instant::now();
+        Phases { started: now, last: now, marks: Vec::new() }
+    }
+
+    /// Ends the step that began at the last mark (or the start).
+    pub fn mark(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.marks.push((name, (now - self.last).as_secs_f64() * 1000.0));
+        self.last = now;
+    }
+
+    pub fn slow(&self) -> Option<f64> {
+        slow_since(self.started)
+    }
+}
+
+impl std::fmt::Display for Phases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (name, ms)) in self.marks.iter().enumerate() {
+            write!(f, "{}{name}={ms:.1}", if i > 0 { " " } else { "" })?;
+        }
+        Ok(())
+    }
+}
+
 pub fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }

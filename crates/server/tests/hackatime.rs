@@ -349,6 +349,19 @@ async fn agent_time_brings_no_hackatime_time() {
 }
 
 #[tokio::test]
+async fn an_ai_heartbeat_without_a_numeric_time_is_skipped() {
+    let app = TestApp::new().await;
+    let (uid, dev) = user(&app, "pat", None).await;
+    event(&app, dev, 1, 100.0, "ai_heartbeat", json!({ "at": "soon" })).await;
+    event(&app, dev, 2, 110.0, "ai_heartbeat", json!({ "at": null })).await;
+    event(&app, dev, 3, 120.0, "ai_heartbeat", json!({})).await;
+    event(&app, dev, 4, 130.0, "ai_heartbeat", json!({ "at": D + 125.0 })).await;
+    let seen = kairos_server::hackatime::seen_by_kairos(&app.st, uid, (D, D + 600.0)).await.unwrap();
+    assert_eq!(seen, vec![(D + 125.0, D + 245.0)]);
+    app.finish().await;
+}
+
+#[tokio::test]
 async fn time_kairos_sent_to_hackatime_is_not_added_back() {
     let (app, _fake, key) = setup().await;
     let (uid, dev) = user(&app, "kim", Some(KIM)).await;

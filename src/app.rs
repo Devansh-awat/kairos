@@ -812,10 +812,13 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     }
     if OS == "windows" {
         // The folder picker is the system's: it takes a path in its name field, and Enter picks that folder.
+        screenshot(&run.join("picker0.png"));
         person.type_text(&folder.to_string_lossy())?;
         sleep(Duration::from_secs(1));
+        screenshot(&run.join("picker1.png"));
         person.enter()?;
         sleep(Duration::from_secs(3));
+        screenshot(&run.join("picker2.png"));
     } else {
         mac_ax(&run.join("ax-panel.txt"), "");
         person.go_to_folder()?;
@@ -840,11 +843,17 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     Ok(log)
 }
 
-/// The whole screen, where the system lets the lab take it (not on Windows, and macOS needs screen recording allowed).
+/// The whole screen, where the system lets the lab take it (macOS needs screen recording allowed).
 fn screenshot(to: &Path) {
     let _ = match OS {
         "macos" => Command::new("screencapture").arg("-x").arg(to).status(),
         "linux" => Command::new("import").args(["-window", "root"]).arg(to).status(),
+        "windows" => {
+            let grab = format!("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
+                $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($bmp); \
+                $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $bmp.Save('{}')", to.display());
+            Command::new("powershell").args(["-NoProfile", "-Command", &grab]).status()
+        }
         _ => return,
     };
 }

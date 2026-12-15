@@ -1,4 +1,5 @@
 mod backend;
+mod capture;
 mod dbus;
 mod dbus_idle;
 #[cfg(test)]
@@ -24,6 +25,8 @@ use kairos_core::exclude::Exclusions;
 
 use crate::classify::{classify_with, Classified};
 use crate::platform::{ttys, Backends, Foreground, Sinks};
+
+pub use capture::capture;
 
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()

@@ -8,6 +8,7 @@ use kairos_core::event::{App, Class, Event, Kind, Testing};
 use crate::browser::BrowserState;
 use crate::classify::{agent_app, is_opencode_desktop, runs_children};
 use crate::exclusions::Excluded;
+use crate::frames::{self, Target};
 use crate::platform::{self, Foreground};
 use crate::watch::Watch;
 use crate::{now, Msg};
@@ -38,9 +39,20 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
         }
         recheck = RECHECK;
         let state = match &current {
-            None => (Class::Other, None, None, None),
+            None => {
+                frames::set_target(None);
+                (Class::Other, None, None, None)
+            }
             Some(fg) => {
                 let c = platform::classify(fg, &excluded.current());
+                frames::set_target(Some(Target {
+                    window: fg.window,
+                    pid: fg.pid,
+                    name: c.app.clone(),
+                    wclass: fg.wclass.clone(),
+                    class: c.class,
+                    project: c.project.as_ref().map(|p| p.id.clone()),
+                }));
                 if runs_children(&c.app, &fg.wclass) || is_opencode_desktop(&c.app, &fg.wclass) {
                     recheck = RECHECK_HOST;
                 }

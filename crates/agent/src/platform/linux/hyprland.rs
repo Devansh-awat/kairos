@@ -18,6 +18,8 @@ struct Window {
     pid: Option<i64>,
     class: Option<String>,
     title: Option<String>,
+    #[serde(rename = "stableId")]
+    stable_id: Option<String>,
 }
 
 fn parse_window(json: &[u8]) -> Option<Foreground> {
@@ -27,12 +29,24 @@ fn parse_window(json: &[u8]) -> Option<Foreground> {
     Some(Foreground { pid, wclass: w.class.unwrap_or_default(), title: w.title.unwrap_or_default(), sessions: Vec::new(), window })
 }
 
-fn active_window(dir: &std::path::Path) -> Option<Foreground> {
+fn active_reply(dir: &std::path::Path) -> Option<Vec<u8>> {
     let mut stream = UnixStream::connect(dir.join(".socket.sock")).ok()?;
     stream.write_all(b"j/activewindow").ok()?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).ok()?;
-    parse_window(&reply)
+    Some(reply)
+}
+
+fn active_window(dir: &std::path::Path) -> Option<Foreground> {
+    parse_window(&active_reply(dir)?)
+}
+
+/// The window in front with the identifier ext-foreign-toplevel-list gives it (Hyprland 0.50 and later).
+pub fn front(dir: &std::path::Path) -> Option<(Foreground, String)> {
+    let reply = active_reply(dir)?;
+    let fg = parse_window(&reply)?;
+    let id = serde_json::from_slice::<Window>(&reply).ok()?.stable_id.filter(|s| !s.is_empty())?;
+    Some((fg, id))
 }
 
 fn changes_focus(line: &[u8]) -> bool {
@@ -75,6 +89,14 @@ mod tests {
     fn parses_the_active_window() {
         let fg = parse_window(br#"{"address":"0x1","class":"kitty","title":"~","pid":4242}"#).unwrap();
         assert_eq!(fg, Foreground { pid: 4242, wclass: "kitty".into(), title: "~".into(), sessions: vec![], window: 1 });
+    }
+
+    #[test]
+    fn the_window_in_front_has_its_stable_id() {
+        let json = br#"{"address":"0x5639cd1078c0","class":"org.inkscape.Inkscape","title":"x","pid":7,"stableId":"1800001b"}"#;
+        let w: Window = serde_json::from_slice(json).unwrap();
+        assert_eq!(w.stable_id.as_deref(), Some("1800001b"));
+        assert_eq!(parse_window(json).unwrap().window, 0x5639cd1078c0);
     }
 
     #[test]

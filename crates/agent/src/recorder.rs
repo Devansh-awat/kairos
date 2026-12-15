@@ -364,11 +364,15 @@ impl Recorder {
             }
             Msg::InputReady => self.input.tracked = true,
             Msg::InputKinds { keys, injected } => (self.keys.tracked, self.injected.tracked) = (keys, injected),
-            Msg::Input(t) if !self.paused() => self.input.push(t),
+            Msg::Input(t) if !self.paused() => {
+                self.input.push(t);
+                crate::frames::saw_input(t);
+            }
             // A reading only shows the newest input, so a key press that a mouse move overtook arrives here alone.
             Msg::Keys(t) if !self.paused() => {
                 self.keys.push(t);
                 self.input.push(t);
+                crate::frames::saw_input(t);
             }
             Msg::Injected(t) if !self.paused() => self.injected.push(t),
             Msg::Input(_) | Msg::Keys(_) | Msg::Injected(_) => {}

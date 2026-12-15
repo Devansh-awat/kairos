@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::exclusions::Excluded;
 use crate::sessions::Sessions;
+use crate::slow;
 use crate::shadow::Shadow;
 use crate::status::{self, Shared};
 use crate::watch::Watch;
@@ -24,7 +25,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(60);
 const HEALTH_EVERY: Duration = Duration::from_secs(3600);
 // A folder's project id changes when a remote is added or the repo renamed, so lookups expire.
 const PROJECT_TTL: Duration = Duration::from_secs(60);
-const MAX_CACHED: usize = 1024;
+const MAX_CACHED: usize = 8192;
 
 // With the editor folders' version, as a folder just noted can name a project a lookup missed.
 pub(crate) type Lookups = HashMap<PathBuf, (Instant, u64, Option<Project>)>;
@@ -45,7 +46,17 @@ pub(crate) fn cached_project(cache: &mut Lookups, cwd: &PathBuf) -> Option<Proje
     if cache.len() >= MAX_CACHED {
         cache.retain(|_, (at, _, _)| at.elapsed() < PROJECT_TTL);
         if cache.len() >= MAX_CACHED {
-            cache.clear();
+            let mut times: Vec<Instant> = cache.values().map(|(at, _, _)| *at).collect();
+            let mid = times.len() / 2;
+            let (_, &mut cutoff, _) = times.select_nth_unstable(mid);
+            cache.retain(|_, (at, _, _)| *at > cutoff);
+            if cache.len() >= MAX_CACHED {
+                let drop_n = cache.len() / 2;
+                let keys: Vec<PathBuf> = cache.keys().take(drop_n).cloned().collect();
+                for k in keys {
+                    cache.remove(&k);
+                }
+            }
         }
     }
     let p = project_of(cwd);
@@ -141,7 +152,7 @@ fn locate(
 
 // What a harness fact becomes. Nothing from a session in an excluded folder, and no edit of an
 // excluded file, even when the session itself is somewhere else.
-fn event_of(f: Found, harness: &str, ex: &Exclusions, projects: &mut Lookups, watch: &Sender<Watch>) -> Option<Event> {
+pub(crate) fn event_of(f: Found, harness: &str, ex: &Exclusions, projects: &mut Lookups, watch: &Sender<Watch>) -> Option<Event> {
     if f.cwd.as_deref().is_some_and(|c| ex.covers(c)) {
         return None;
     }
@@ -207,8 +218,13 @@ pub fn spawn(
         loop {
             wsl.refresh(&saved);
             let mut reported = false;
+            let pass = Instant::now();
+            let mut pass_found = 0;
             for s in srcs.iter_mut().chain(wsl.running()) {
+                let polled = Instant::now();
                 let found = s.poll();
+                slow::note_n("source_poll", s.name(), polled, found.len());
+                pass_found += found.len();
                 reported |= !found.is_empty();
                 // Read after the poll: anything it found was written before this, so a folder
                 // excluded in the meantime is already on the list.
@@ -237,6 +253,7 @@ pub fn spawn(
                     status::set(&status, |st| add(st.readers.entry(harness).or_default()));
                 }
             }
+            slow::note_n("source_pass", "all", pass, pass_found);
             if health_at.elapsed() >= HEALTH_EVERY {
                 for (harness, h) in std::mem::take(&mut health) {
                     let mut e = Event::new(now(), None, Kind::Reader { read: h.read, unreadable: h.unreadable });
@@ -251,9 +268,11 @@ pub fn spawn(
                 let mut state: Map<String, Value> =
                     saved.as_object().into_iter().flatten().filter(|(k, _)| k.contains("@wsl:")).map(|(k, v)| (k.clone(), v.clone())).collect();
                 state.extend(srcs.iter().chain(wsl.all()).map(|s| (s.name().to_string(), s.state())));
+                let saving = Instant::now();
                 let text = Value::Object(state).to_string();
                 if text != saved_text {
                     save(&state_path, &text);
+                    slow::note_n("source_state_save", "sources.json", saving, text.len());
                     saved_text = text;
                 }
                 saved_at = Instant::now();

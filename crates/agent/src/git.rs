@@ -297,6 +297,12 @@ fn add_installed_git_to_path() -> bool {
     false
 }
 
+/// For the timing runs in perf.rs: a git command through kairosd's own runner, and whether it worked.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn run_for_perf(root: &Path, args: &[&str]) -> bool {
+    Git::default().run(Some(root), args, Buf::default()).is_ok()
+}
+
 #[derive(Clone)]
 struct Git {
     program: OsString,
@@ -329,6 +335,13 @@ impl Git {
     }
 
     fn run_with<S: Sink>(&self, root: Option<&Path>, args: &[&str], input: Option<Vec<u8>>, sink: S) -> Result<S, Fail> {
+        let started = Instant::now();
+        let out = self.run_inner(root, args, input, sink);
+        crate::slow::note("git", args.first().copied().unwrap_or(""), started);
+        out
+    }
+
+    fn run_inner<S: Sink>(&self, root: Option<&Path>, args: &[&str], input: Option<Vec<u8>>, sink: S) -> Result<S, Fail> {
         if root.is_some_and(|r| !r.is_dir()) {
             return Err(Fail::Gone);
         }
@@ -362,10 +375,14 @@ impl Git {
             let _ = tx.send(sink);
         });
         let deadline = Instant::now() + GIT_TIMEOUT;
+        let mut wait_us = 500u64;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break s,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_micros(wait_us));
+                    wait_us = (wait_us * 2).min(10_000);
+                }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();

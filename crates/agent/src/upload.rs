@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::diag::diag;
 use crate::http::{self, Fresh};
+use crate::slow;
 use crate::status::{self, Shared};
 use crate::{now, Msg};
 
@@ -47,7 +48,7 @@ fn receipt(res: &reqwest::blocking::Response) -> Option<String> {
     (token.len() <= 96 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')).then(|| token.to_string())
 }
 
-fn only_receipts(lines: &[String]) -> bool {
+pub(crate) fn only_receipts(lines: &[String]) -> bool {
     lines.iter().all(|l| serde_json::from_str::<Value>(l).is_ok_and(|v| v["kind"] == "receipt"))
 }
 
@@ -103,11 +104,20 @@ fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usiz
     let failing = state.failing.clone();
     let save = |s: &State| State { failing: failing.clone(), ..s.clone() }.save(dir).map_err(|e| Fail::Retry(format!("saving upload.json: {e}")));
     loop {
+        let flushing = Instant::now();
         upload::flush(dir);
+        slow::note("upload_flush", "log", flushing);
+        let preparing = Instant::now();
         let Some(batch) = upload::next_batch(dir, &state, max) else {
+            slow::note("upload_batch", "next_batch", preparing);
             return Ok((sent, kept));
         };
-        match post(client, acct, batch.body())? {
+        let body = batch.body();
+        slow::note_n("upload_batch", "next_batch", preparing, batch.lines.len());
+        let posting = Instant::now();
+        let reply = post(client, acct, body);
+        slow::note_n("upload_post", "events", posting, batch.lines.len());
+        match reply? {
             Reply::Accepted(token) => {
                 if token.is_some() && !only_receipts(&batch.lines) {
                     kept = token;
@@ -173,7 +183,9 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
             if halted.as_ref() == Some(&acct) {
                 continue;
             }
+            let syncing = Instant::now();
             let result = sync(&dir, &acct, client.get(), BATCH);
+            slow::note("upload_sync", "all", syncing);
             if matches!(result, Err(Fail::Down(_))) {
                 client.mark();
             }

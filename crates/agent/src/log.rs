@@ -54,6 +54,7 @@ impl Log {
     }
 
     pub fn append(&mut self, mut e: Event) -> Result<Event> {
+        let (started, kind) = (std::time::Instant::now(), e.kind.name());
         let labels = crate::labels::take(&mut e);
         if let Some(hash) = take_reanchor(&self.dir) {
             self.last_hash = hash;
@@ -80,6 +81,7 @@ impl Log {
         if let Some(l) = labels {
             crate::labels::keep(&self.dir, &written, l);
         }
+        crate::slow::note("log_append", kind, started);
         Ok(written)
     }
 

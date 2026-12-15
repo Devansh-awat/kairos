@@ -1,4 +1,7 @@
-use std::fs;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
@@ -6,23 +9,43 @@ use crate::classify::{normalize, Procs, Tree};
 
 pub struct ProcFs {
     tree: Tree,
+    ttys: HashMap<u32, u64>,
+}
+
+fn parse_stat_ppid_tty(buf: &[u8]) -> Option<(u32, u64)> {
+    let rparen = buf.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(buf.get(rparen + 1..)?).ok()?;
+    let mut fields = rest.split_ascii_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let _pgrp = fields.next()?;
+    let _session = fields.next()?;
+    let tty = fields.next().and_then(|s| s.parse::<i64>().ok()).and_then(|t| u64::try_from(t).ok()).unwrap_or(0);
+    Some((ppid, tty))
 }
 
 impl ProcFs {
     pub fn scan() -> ProcFs {
         let mut tree = Tree::default();
+        let mut ttys = HashMap::new();
+        let mut path = String::with_capacity(32);
+        let mut buf = [0u8; 512];
         for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
                 continue;
             };
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-            let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else { continue };
-            let Some(pp) = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
+            path.clear();
+            let _ = write!(&mut path, "/proc/{pid}/stat");
+            let Ok(mut f) = File::open(&path) else { continue };
+            let Ok(n) = f.read(&mut buf) else { continue };
+            let Some((pp, tty)) = parse_stat_ppid_tty(&buf[..n]) else { continue };
             tree.insert(pid, pp);
+            if tty != 0 {
+                ttys.insert(pid, tty);
+            }
         }
-        ProcFs { tree }
+        ProcFs { tree, ttys }
     }
 
     pub fn show(&mut self, owner: u32, pids: &[u32]) {
@@ -77,10 +100,7 @@ impl Procs for ProcFs {
     }
 
     fn tty(&self, pid: u32) -> Option<u64> {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rest = &stat[stat.rfind(')')? + 1..];
-        let tty = rest.split_whitespace().nth(4)?.parse::<i64>().ok()?;
-        u64::try_from(tty).ok().filter(|t| *t != 0)
+        self.ttys.get(&pid).copied()
     }
 }
 

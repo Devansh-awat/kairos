@@ -16,6 +16,8 @@ mod labels;
 mod log;
 mod logs;
 mod platform;
+#[cfg(all(test, target_os = "linux"))]
+mod perf;
 mod ports;
 mod machine;
 mod project_ids;
@@ -23,6 +25,7 @@ mod recorder;
 mod relay;
 mod sessions;
 mod shadow;
+mod slow;
 mod status;
 mod stop;
 mod tokens;
@@ -74,6 +77,22 @@ pub enum Msg {
     Backends(Backends),
     /// kairosd is about to stop: write what the minute so far holds, then answer.
     Stop(mpsc::Sender<()>),
+}
+
+impl Msg {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Msg::Event(e) | Msg::Hook(e) => e.kind.name(),
+            Msg::PresenceReady => "presence_ready",
+            Msg::InputReady | Msg::InputKinds { .. } | Msg::Input(_) | Msg::Keys(_) | Msg::Injected(_) => "input",
+            Msg::PresenceLost => "presence_lost",
+            Msg::Resumed | Msg::Resume => "resume",
+            Msg::Idled => "idled",
+            Msg::Pause(_) => "pause",
+            Msg::Backends(_) => "backends",
+            Msg::Stop(_) => "stop",
+        }
+    }
 }
 
 pub fn now() -> f64 {

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
-use kairos_core::credit::{is_work, total_credit_secs, Rule, BRIDGE_MAX_SECS};
-use kairos_core::event::{input_bits, load_events, log_files, Event, Kind, INPUT_WINDOW_SECS};
+use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS};
+use kairos_core::event::{input_bits, load_events_with, log_files, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
 
 use crate::diag::diag;
@@ -66,13 +66,13 @@ impl Seen {
 struct Today {
     date: NaiveDate,
     events: Vec<Event>,
+    dirty: bool,
+    cached_secs: f64,
 }
 
 impl Today {
-    fn load(date: NaiveDate) -> Today {
-        let path = paths::log_path(&date.to_string());
-        let events = if path.exists() { load_events(&path).unwrap_or_default() } else { Vec::new() };
-        Today { date, events }
+    fn from_events(date: NaiveDate, events: Vec<Event>) -> Today {
+        Today { date, dirty: !events.is_empty(), cached_secs: 0.0, events }
     }
 
     fn push(&mut self, e: Event) {
@@ -82,22 +82,26 @@ impl Today {
             let since = midnight(self.date);
             self.events.retain(|e| e.ts >= since);
             self.date = date;
+            self.dirty = true;
         }
         self.events.push(e);
+        self.dirty = true;
     }
 
-    fn credited_secs(&self) -> f64 {
+    fn credited_secs(&mut self) -> f64 {
+        if !self.dirty {
+            return self.cached_secs;
+        }
         let start = midnight(self.date);
-        let credits: Vec<_> = Rule::CURRENT
-            .apply(&self.events)
-            .into_iter()
-            .filter(|c| c.end > start)
-            .map(|mut c| {
-                c.start = c.start.max(start);
-                c
-            })
-            .collect();
-        total_credit_secs(&credits)
+        let mut secs = 0.0;
+        for c in Rule::CURRENT.apply(&self.events) {
+            if c.end > start {
+                secs += c.end - c.start.max(start);
+            }
+        }
+        self.cached_secs = secs;
+        self.dirty = false;
+        secs
     }
 }
 
@@ -105,21 +109,38 @@ fn midnight(date: NaiveDate) -> f64 {
     Local.from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap_or_default()).earliest().map_or(0.0, |t| t.timestamp() as f64)
 }
 
-/// A pause that was still on when kairosd last stopped. It holds across a restart: the server leaves out everything
-/// until it ends, so recording again would only send what the person asked not to.
-fn pending_pause(dir: &Path) -> Option<f64> {
+/// A pause that was still on when kairosd last stopped holds across a restart: the server leaves out everything
+/// until it ends, so recording again would only send what the person asked not to. Today's events come from the same read.
+fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Today) {
     let files = log_files(dir);
+    let today_path = paths::log_path(&date.to_string());
     let mut until = None;
+    let mut today_events = Vec::new();
+    let mut loaded_today = false;
     for path in &files[files.len().saturating_sub(2)..] {
-        for e in load_events(path).unwrap_or_default() {
+        let is_today = path == &today_path;
+        loaded_today |= is_today;
+        let _ = load_events_with(path, |e| {
             match e.kind {
                 Kind::Pause { until: u } => until = Some(u),
                 Kind::Resume {} => until = None,
                 _ => {}
             }
-        }
+            if is_today {
+                today_events.push(e);
+            }
+        });
     }
-    until.filter(|u| *u > now())
+    if !loaded_today && today_path.exists() {
+        let _ = load_events_with(&today_path, |e| today_events.push(e));
+    }
+    today_events.shrink_to_fit();
+    (until.filter(|u| *u > now()), Today::from_events(date, today_events))
+}
+
+#[cfg(test)]
+fn pending_pause(dir: &Path) -> Option<f64> {
+    load_startup(dir, Local::now().date_naive()).0
 }
 
 fn is_fact(k: &Kind) -> bool {
@@ -169,6 +190,7 @@ fn describe(e: &Event) -> String {
 impl Recorder {
     pub fn open(dir: &Path, status: Shared, hooks: bool) -> Result<Recorder> {
         let log = Log::open(&dir.to_path_buf())?;
+        let (paused_until, today) = load_startup(dir, Local::now().date_naive());
         Ok(Recorder {
             log,
             status,
@@ -179,12 +201,12 @@ impl Recorder {
             input: Seen::default(),
             keys: Seen::default(),
             injected: Seen::default(),
-            paused_until: pending_pause(dir),
+            paused_until,
             held_focus: None,
             work: false,
             left_work: None,
             held: Vec::new(),
-            today: Today::load(Local::now().date_naive()),
+            today,
             next_status: Instant::now(),
         })
     }
@@ -252,7 +274,9 @@ impl Recorder {
     }
 
     fn publish(&mut self) {
+        let started = Instant::now();
         let secs = self.today.credited_secs();
+        crate::slow::note_n("credit_today", "status", started, self.today.events.len());
         let paused_until = self.paused_until;
         status::set(&self.status, |s| {
             s.today_secs = secs;
@@ -421,7 +445,11 @@ impl Recorder {
         self.set_backends(&backends);
         loop {
             match rx.recv_timeout(self.next_wake()) {
-                Ok(msg) => self.handle(msg),
+                Ok(msg) => {
+                    let (started, name) = (Instant::now(), msg.name());
+                    self.handle(msg);
+                    crate::slow::note("recorder_msg", name, started);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -504,10 +532,10 @@ mod tests {
         let m = midnight(today);
         let present = |ts: f64| Event::new(ts, None, Kind::Present { input: Some(input_bits(ts, &[ts - 30.0])), keys: None, injected: None });
         let terminal = Kind::Focus { class: kairos_core::event::Class::Terminal, app: None, testing: None };
-        let mut day = Today {
-            date: yesterday,
-            events: vec![present(midnight(yesterday) - 60.0), Event::new(m - 120.0, Some("o/r".into()), terminal), present(m - 60.0), present(m)],
-        };
+        let mut day = Today::from_events(
+            yesterday,
+            vec![present(midnight(yesterday) - 60.0), Event::new(m - 120.0, Some("o/r".into()), terminal), present(m - 60.0), present(m)],
+        );
         day.push(present(m + 60.0));
         day.push(present(m + 120.0));
         assert_eq!(day.date, today);
@@ -518,7 +546,7 @@ mod tests {
     fn recorder(name: &str) -> (Recorder, TestDir) {
         let dir = std::env::temp_dir().join(format!("kairos-recorder-{}-{name}", std::process::id()));
         let mut rec = Recorder::open(&dir, status::shared(), false).unwrap();
-        rec.today = Today { date: Local::now().date_naive(), events: Vec::new() };
+        rec.today = Today::from_events(Local::now().date_naive(), Vec::new());
         rec.handle(Msg::Event(focus(900.0, Class::Editor)));
         (rec, TestDir(dir))
     }

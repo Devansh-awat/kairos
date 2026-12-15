@@ -448,6 +448,9 @@ fn check_session(
             want.files = paths.len();
         }
         let of = |kind: &str| got.iter().filter(|e| e["kind"] == kind).copied().collect::<Vec<_>>();
+        // Claude Code runs a subagent in the background and holds its report until the turn has ended, so the report
+        // wakes the agent for a turn of its own, with nothing left to do.
+        let woken = usize::from(h.id == "claude-code" && turn.acts.iter().any(|a| matches!(a, Act::Spawn { .. })));
         let prompt = got[0];
         differ(&mut problems, n, "prompt.words", &prompt["words"], json!(want.prompt_words));
         differ(&mut problems, n, "prompt.pasted", &prompt["pasted"], json!(want.pasted));
@@ -463,7 +466,7 @@ fn check_session(
             differ(&mut problems, n, &format!("{}.project", e["kind"].as_str().unwrap_or("?")), &e["project"], json!(want));
         }
         problems.dedup();
-        differ(&mut problems, n, "agent_start count", &json!(of("agent_start").len()), json!(want.starts));
+        differ(&mut problems, n, "agent_start count", &json!(of("agent_start").len()), json!(want.starts + woken));
         let edits: Vec<Value> = of("agent_edit").iter().map(|e| json!([e["path"], e["added"], e["removed"]])).collect();
         // Pi logs a whole-file write without its lines, so Kairos can't tell a new file from one written over.
         let want_edits: Vec<_> = want.edits.iter().filter(|e| h.counts_writes || !want.writes.contains(e)).collect();
@@ -487,7 +490,11 @@ fn check_session(
             }
         }
         let done = of("reply_done");
-        differ(&mut problems, n, "reply_done count", &json!(done.len()), json!(usize::from(!steered || i == end)));
+        differ(&mut problems, n, "reply_done count", &json!(done.len()), json!(usize::from(!steered || i == end) + woken));
+        if let (1, Some(w)) = (woken, done.get(1)) {
+            differ(&mut problems, n, "wake reply_done.tools", &w["tools"], json!(0));
+            differ(&mut problems, n, "wake reply_done.files_changed", &w["files_changed"], json!(0));
+        }
         if let Some(d) = done.first() {
             // A subagent's report that reaches fx before its turn ends joins the turn, and the model has nothing to add to
             // it, so fx shows "Done." of its own. One that comes later starts a turn of its own.

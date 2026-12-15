@@ -817,6 +817,7 @@ p code {
 .form input[type=text],
 .form input[type=email],
 .form select,
+.form textarea,
 .inline input[type=text],
 .inline select {
   display: block;
@@ -827,6 +828,10 @@ p code {
   background: var(--tint);
   color: var(--ink);
   font: inherit;
+}
+
+.form textarea {
+  resize: vertical;
 }
 
 .form label.check {

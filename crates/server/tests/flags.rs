@@ -28,8 +28,9 @@ async fn a_flag_with_no_row_uses_its_default_and_unknown_rows_are_ignored() {
     assert_eq!(flags::audience(&app.st.pool, Flag::HackatimeSync).await.unwrap(), Audience::Admins);
     app.exec("INSERT INTO flags (name, audience) VALUES ('retired_thing', 'everyone')").await;
     let all = flags::all(&app.st.pool).await.unwrap();
-    assert_eq!(all.len(), 1);
+    assert_eq!(all.iter().map(|f| f.flag).collect::<Vec<_>>(), Flag::ALL);
     assert_eq!((all[0].flag, all[0].audience, all[0].by.as_deref(), all[0].at.as_deref()), (Flag::HackatimeSync, Audience::Admins, None, None));
+    assert_eq!(all[1].audience, Audience::Admins, "frames start with admins");
     assert!(app.st.pool.get().await.unwrap().execute("INSERT INTO flags (name, audience) VALUES ('x', 'nobody')", &[]).await.is_err());
     app.finish().await;
 }

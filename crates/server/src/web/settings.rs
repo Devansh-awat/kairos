@@ -15,7 +15,8 @@ use super::{Base, Ctx};
 use crate::accounts::{self, check_username};
 use crate::aliases::{self, canon_projects};
 use crate::auth::{clear_session, Session, SignedIn};
-use crate::{audit, credit, hackatime_sync, labels, live, tokens};
+use crate::flags::{self, Flag};
+use crate::{audit, credit, frames, hackatime_sync, labels, live, tokens};
 use crate::util::{clean, err, now, Res};
 use crate::St;
 
@@ -86,6 +87,8 @@ struct SettingsPage {
     tokens: tokens::Settings,
     token_data: bool,
     labels_on: bool,
+    frames: Option<frames::Settings>,
+    frames_max: usize,
     ranges: &'static [(&'static str, &'static str, u64, &'static str)],
 }
 
@@ -100,6 +103,9 @@ const NOTICES: &[(&str, &str)] = &[
     ("tokens_deleted", "Token stats are off, and the ones Kairos had are deleted."),
     ("labels_on", "Prompt labels are on. Your devices start labeling new prompts within a few minutes."),
     ("labels_off", "Prompt labels are off."),
+    ("frames_on", "Frames are on. Your Linux devices start keeping them within a few minutes."),
+    ("frames_saved", "Apps saved."),
+    ("frames_off", "Frames are off. Pictures already kept stay on your devices."),
     ("hackatime_connected", "Hackatime connected."),
     ("hackatime_disconnected", "Hackatime disconnected."),
     ("hackatime_on", "Sending to Hackatime. It shows up there within a few hours."),
@@ -181,6 +187,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
     let token_settings = tokens::settings(&c, s.user.id).await?;
     let token_data = tokens::any(&c, s.user.id, None).await?;
     let labels_on = labels::on(&c, s.user.id).await?;
+    let frames = if flags::enabled_for(&st.pool, Flag::Frames, &s.user).await? { Some(frames::settings(&c, s.user.id).await?) } else { None };
     let page = SettingsPage {
         base: Base::new(st, ctx, "Settings · Kairos"),
         profile,
@@ -197,6 +204,8 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
         tokens: token_settings,
         token_data,
         labels_on,
+        frames,
+        frames_max: frames::MAX_APPS,
         ranges: &RANGES,
     };
     Ok((status, axum::response::Html(page.render()?)).into_response())
@@ -304,6 +313,36 @@ pub async fn labels(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<L
     let on = f.on == "1";
     st.pool.get().await?.execute("UPDATE users SET labels_on = $2 WHERE id = $1", &[&s.user.id, &on]).await?;
     Ok(Redirect::to(&format!("/settings?done={}#labels", if on { "labels_on" } else { "labels_off" })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct FramesForm {
+    csrf: String,
+    on: Option<String>,
+    apps: Option<String>,
+}
+
+pub async fn frames(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<FramesForm>) -> Res<Response> {
+    s.check_csrf(&f.csrf)?;
+    if !flags::enabled_for(&st.pool, Flag::Frames, &s.user).await? {
+        return Ok(Redirect::to("/settings").into_response());
+    }
+    let c = st.pool.get().await?;
+    let done = match (f.on.as_deref(), f.apps) {
+        (_, Some(text)) => {
+            c.execute("UPDATE users SET frame_apps = $2 WHERE id = $1", &[&s.user.id, &frames::clean_apps(&text)]).await?;
+            "frames_saved"
+        }
+        (Some("1"), None) => {
+            c.execute("UPDATE users SET frames_on = TRUE WHERE id = $1", &[&s.user.id]).await?;
+            "frames_on"
+        }
+        _ => {
+            c.execute("UPDATE users SET frames_on = FALSE WHERE id = $1", &[&s.user.id]).await?;
+            "frames_off"
+        }
+    };
+    Ok(Redirect::to(&format!("/settings?done={done}#frames")).into_response())
 }
 
 #[derive(Deserialize)]

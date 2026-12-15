@@ -610,20 +610,51 @@ fn bridged(
             by_project.entry(p).or_default().push((c.start, c.end));
         }
     }
+    let mut spans_work: HashMap<&str, Vec<Interval>> = HashMap::new();
+    let mut spans_editor: HashMap<&str, Vec<Interval>> = HashMap::new();
+    for s in spans {
+        if let Some(p) = s.project {
+            if is_work(s.class) {
+                spans_work.entry(p).or_default().push((s.start, s.end));
+            }
+            if s.class == Class::Editor {
+                spans_editor.entry(p).or_default().push((s.start, s.end));
+            }
+        }
+    }
+    let mut turns_by: HashMap<&str, Vec<Interval>> = HashMap::new();
+    let mut turns_none: Vec<Interval> = Vec::new();
+    for t in turns {
+        match t.project {
+            Some(p) => turns_by.entry(p).or_default().push((t.from, t.until)),
+            None if v12 => turns_none.push((t.from, t.until)),
+            None => {}
+        }
+    }
+    let mut ev_by: HashMap<&str, Vec<Interval>> = HashMap::new();
+    for &(t, p) in evidence {
+        if let Some(p) = p {
+            ev_by.entry(p).or_default().push((t - reach, t + reach));
+        }
+    }
     let recent = union(input.iter().map(|&(s, e)| (s, e + BRIDGE_WAIT_SECS)).collect());
     let (mut bridges, mut trips) = (Vec::new(), Vec::new());
     for (project, list) in by_project {
-        let windows = |class: fn(Class) -> bool| union(spans.iter().filter(|s| class(s.class) && s.project == Some(project)).map(|s| (s.start, s.end)).collect());
-        let home = windows(is_work);
+        let home = union(spans_work.remove(project).unwrap_or_default());
         let active = meet(&home, input);
-        let running = union(turns.iter().filter(|t| t.project == Some(project) || (v12 && t.project.is_none())).map(|t| (t.from, t.until)).collect());
-        let vouched = union(evidence.iter().filter(|x| x.1 == Some(project)).map(|x| (x.0 - reach, x.0 + reach)).collect());
-        let gated = minus(&meet(&windows(|c| c == Class::Editor), &running), &vouched);
+        let mut r_list = turns_by.remove(project).unwrap_or_default();
+        if v12 && !turns_none.is_empty() {
+            r_list.extend_from_slice(&turns_none);
+        }
+        let running = union(r_list);
+        let vouched = union(ev_by.remove(project).unwrap_or_default());
+        let editor_win = union(spans_editor.remove(project).unwrap_or_default());
+        let gated = minus(&meet(&editor_win, &running), &vouched);
         let blocked = union([minus(&running, &recent), gated].concat());
-        let anchored = |lo: f64, hi: f64| total_secs(&within(&active, lo, hi)) >= BRIDGE_ANCHOR_SECS;
+        let anchored = |lo: f64, hi: f64| within_secs(&active, lo, hi) >= BRIDGE_ANCHOR_SECS;
         for w in union(list).windows(2) {
             let (lo, hi) = (w[0].1, w[1].0);
-            if hi - lo > BRIDGE_MAX_SECS || !within(pauses, lo, hi).is_empty() || !anchored(lo - BRIDGE_MAX_SECS, lo) || !anchored(hi, hi + BRIDGE_MAX_SECS) {
+            if hi - lo > BRIDGE_MAX_SECS || has_overlap(pauses, lo, hi) || !anchored(lo - BRIDGE_MAX_SECS, lo) || !anchored(hi, hi + BRIDGE_MAX_SECS) {
                 continue;
             }
             let stay = within(&home, lo, hi);
@@ -638,7 +669,27 @@ fn bridged(
 
 /// A sorted, disjoint list less another.
 fn minus(list: &[Interval], holes: &[Interval]) -> Vec<Interval> {
-    list.iter().flat_map(|&(lo, hi)| outside(&within(holes, lo, hi), lo, hi)).collect()
+    let Some(first) = list.first() else { return Vec::new() };
+    let mut out = Vec::with_capacity(list.len());
+    let mut j = holes.partition_point(|h| h.1 <= first.0);
+    for &(lo, hi) in list {
+        let mut cur = lo;
+        while j < holes.len() && holes[j].1 <= cur {
+            j += 1;
+        }
+        let mut k = j;
+        while k < holes.len() && holes[k].0 < hi {
+            if holes[k].0 > cur {
+                out.push((cur, holes[k].0));
+            }
+            cur = cur.max(holes[k].1);
+            k += 1;
+        }
+        if hi > cur {
+            out.push((cur, hi));
+        }
+    }
+    out
 }
 
 /// [lo, hi) less a sorted, disjoint list inside it.
@@ -708,6 +759,28 @@ fn within(list: &[Interval], lo: f64, hi: f64) -> Vec<Interval> {
     list[first..].iter().take_while(|w| w.0 < hi).map(|w| (w.0.max(lo), w.1.min(hi))).collect()
 }
 
+fn within_secs(list: &[Interval], lo: f64, hi: f64) -> f64 {
+    let first = list.partition_point(|w| w.1 <= lo);
+    let mut sum = 0.0;
+    for &(s, e) in &list[first..] {
+        if s >= hi {
+            break;
+        }
+        sum += e.min(hi) - s.max(lo);
+    }
+    sum
+}
+
+fn has_overlap(list: &[Interval], lo: f64, hi: f64) -> bool {
+    let first = list.partition_point(|w| w.1 <= lo);
+    list.get(first).is_some_and(|w| w.0 < hi)
+}
+
+fn contains_point(list: &[Interval], at: f64) -> bool {
+    let i = list.partition_point(|w| w.1 <= at);
+    list.get(i).is_some_and(|w| w.0 <= at && at < w.1)
+}
+
 fn meet(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
     let (mut i, mut j) = (0, 0);
     let mut out = Vec::new();
@@ -727,14 +800,35 @@ fn meet(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
 
 /// Time inside [lo, hi) that is in `base` while an agent window that `fits` was in front.
 fn in_front(spans: &[Span], base: &[Interval], project: Option<&str>, app: Option<App>, lo: f64, hi: f64, v7: bool) -> Vec<Interval> {
-    let first = spans.partition_point(|s| s.end <= lo);
-    let front: Vec<Interval> = spans[first..]
-        .iter()
-        .take_while(|s| s.start < hi)
-        .filter(|s| is_agent(s.class) && fits(s, project, app, v7))
-        .map(|s| (s.start.max(lo), s.end.min(hi)))
-        .collect();
-    meet(&front, &within(base, lo, hi))
+    let mut i = spans.partition_point(|s| s.end <= lo);
+    let mut j = base.partition_point(|w| w.1 <= lo);
+    let mut out = Vec::new();
+    while i < spans.len() && j < base.len() {
+        let s = &spans[i];
+        if s.start >= hi {
+            break;
+        }
+        if !(is_agent(s.class) && fits(s, project, app, v7)) {
+            i += 1;
+            continue;
+        }
+        let (bs, be) = base[j];
+        if bs >= hi {
+            break;
+        }
+        let (fs, fe) = (s.start.max(lo), s.end.min(hi));
+        let (ws, we) = (bs.max(lo), be.min(hi));
+        let (a, b) = (fs.max(ws), fe.min(we));
+        if b > a {
+            out.push((a, b));
+        }
+        if fe < we {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
 }
 
 /// The latest `budget` seconds of a sorted, disjoint list.
@@ -1001,6 +1095,21 @@ fn edit_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v7:
             _ => None,
         })
         .collect();
+    let mut untraced_all: Vec<Interval> = Vec::new();
+    let mut untraced_none: Vec<Interval> = Vec::new();
+    let mut untraced_by: HashMap<&str, Vec<Interval>> = HashMap::new();
+    for t in turns {
+        if !t.harness.is_some_and(|h| EDIT_TRACED.contains(&h)) {
+            untraced_all.push((t.from, t.until));
+            match t.project {
+                Some(p) => untraced_by.entry(p).or_default().push((t.from, t.until)),
+                None => untraced_none.push((t.from, t.until)),
+            }
+        }
+    }
+    let untraced_all = union(untraced_all);
+    let untraced_none = union(untraced_none);
+    let untraced_by: HashMap<&str, Vec<Interval>> = untraced_by.into_iter().map(|(k, v)| (k, union(v))).collect();
     let mut out = Vec::new();
     for e in ev {
         match &e.kind {
@@ -1008,18 +1117,23 @@ fn edit_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v7:
                 out.push((*at, e.project.as_deref()))
             }
             Kind::FileSave { paths, .. } => {
-                let traced = turns
-                    .iter()
-                    .take_while(|t| t.from <= e.ts)
-                    .filter(|t| t.until > e.ts && project_fits(e.project.as_deref(), t.project, v7))
-                    .all(|t| t.harness.is_some_and(|h| EDIT_TRACED.contains(&h)));
+                let untraced = match e.project.as_deref() {
+                    None => contains_point(&untraced_all, e.ts),
+                    Some(p) => {
+                        untraced_by.get(p).is_some_and(|iv| contains_point(iv, e.ts))
+                            || (!v7 && contains_point(&untraced_none, e.ts))
+                    }
+                };
+                if untraced {
+                    continue;
+                }
                 let first = agent_edits.partition_point(|a| a.0 < e.ts - params.edit_evidence_secs);
                 let near: Vec<_> = agent_edits[first..]
                     .iter()
                     .take_while(|a| a.0 <= e.ts + params.edit_evidence_secs)
                     .filter(|a| a.1 == e.project.as_deref())
                     .collect();
-                if traced && paths.iter().any(|p| !near.iter().any(|a| a.2 == p)) {
+                if paths.iter().any(|p| !near.iter().any(|a| a.2 == p)) {
                     out.push((e.ts, e.project.as_deref()));
                 }
             }
@@ -1041,6 +1155,21 @@ fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v
             _ => None,
         })
         .collect();
+    let mut ed_all: Vec<Interval> = Vec::new();
+    let mut ed_none: Vec<Interval> = Vec::new();
+    let mut ed_by: HashMap<&str, Vec<Interval>> = HashMap::new();
+    for t in turns {
+        if t.harness.is_some_and(|h| IN_EDITOR.contains(&h)) {
+            ed_all.push((t.from, t.until));
+            match t.project {
+                Some(p) => ed_by.entry(p).or_default().push((t.from, t.until)),
+                None => ed_none.push((t.from, t.until)),
+            }
+        }
+    }
+    let ed_all = union(ed_all);
+    let ed_none = union(ed_none);
+    let ed_by: HashMap<&str, Vec<Interval>> = ed_by.into_iter().map(|(k, v)| (k, union(v))).collect();
     let mut out = Vec::new();
     for e in ev {
         let Kind::Heartbeat { at, write: true, path, ai_lines, human_lines, .. } = &e.kind else { continue };
@@ -1056,10 +1185,11 @@ fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v
         let agent = path.as_deref().is_some_and(|p| {
             agent_edits[first..].iter().take_while(|a| a.0 <= at + params.edit_evidence_secs).any(|a| a.1 == project && a.2 == p)
         });
-        let in_editor = turns
-            .iter()
-            .take_while(|t| t.from <= *at)
-            .any(|t| t.until > *at && (project_fits(project, t.project, true) || (v12 && t.project.is_none())) && t.harness.is_some_and(|h| IN_EDITOR.contains(&h)));
+        let in_editor = !typed
+            && match project {
+                None => contains_point(&ed_all, *at),
+                Some(p) => ed_by.get(p).is_some_and(|iv| contains_point(iv, *at)) || (v12 && contains_point(&ed_none, *at)),
+            };
         if !agent && (typed || !in_editor) {
             out.push((*at, project));
         }
@@ -1070,21 +1200,24 @@ fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v
 
 fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, Option<&str>)], reach: f64, v7: bool, v12: bool) -> Vec<Credit> {
     let busy = union(turns.iter().map(|t| (t.from, t.until)).collect());
-    let mut out = Vec::new();
+    let mut running_cache: HashMap<Option<String>, Vec<Interval>> = HashMap::new();
+    let mut out = Vec::with_capacity(edits.len());
     for c in edits {
-        if within(&busy, c.start, c.end).is_empty() {
+        if !has_overlap(&busy, c.start, c.end) {
             out.push(c);
             continue;
         }
         let project = c.project.as_deref();
-        let running = union(
-            turns
-                .iter()
-                .take_while(|t| t.from < c.end)
-                .filter(|t| t.until > c.start && (project_fits(project, t.project, v7) || (v12 && t.project.is_none())))
-                .map(|t| (t.from.max(c.start), t.until.min(c.end)))
-                .collect(),
-        );
+        let all_running = running_cache.entry(c.project.clone()).or_insert_with(|| {
+            union(
+                turns
+                    .iter()
+                    .filter(|t| project_fits(project, t.project, v7) || (v12 && t.project.is_none()))
+                    .map(|t| (t.from, t.until))
+                    .collect(),
+            )
+        });
+        let running = within(all_running, c.start, c.end);
         let first = evidence.partition_point(|x| x.0 < c.start - reach);
         let vouched = union(
             evidence[first..]
@@ -1102,12 +1235,23 @@ fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, O
 
 /// Seconds a typing credit may stand on: presence, and where the log says so, only seconds with input.
 fn typing_base(presents: &[(f64, f64, Option<u64>)], presence: &[Interval]) -> Vec<Interval> {
-    let mut seconds = Vec::new();
+    let mut seconds = Vec::with_capacity(presents.len() * 4);
+    let mask = (1u64 << PRESENT_SECS as u32) - 1;
     for &(lo, hi, bits) in presents {
         match bits {
             Some(bits) => {
+                let mut b = bits & mask;
                 let start = hi - PRESENT_SECS;
-                seconds.extend((0..PRESENT_SECS as u32).filter(|i| bits >> i & 1 == 1).map(|i| (start + f64::from(i), start + f64::from(i) + 1.0)));
+                let mut pos = 0u32;
+                while b != 0 {
+                    let skip = b.trailing_zeros();
+                    pos += skip;
+                    b >>= skip;
+                    let run = b.trailing_ones();
+                    seconds.push((start + f64::from(pos), start + f64::from(pos + run)));
+                    pos += run;
+                    b >>= run;
+                }
             }
             None => seconds.push((lo, hi)),
         }
@@ -1494,36 +1638,88 @@ fn reading_credits_v3(ev: &[&Event], windows: &[Interval]) -> Vec<Credit> {
     out
 }
 
+fn merge_sorted_intervals(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
+    let mut out: Vec<Interval> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(&x), Some(&y)) if x.0 <= y.0 => {
+                i += 1;
+                x
+            }
+            (_, Some(&y)) => {
+                j += 1;
+                y
+            }
+            (Some(&x), None) => {
+                i += 1;
+                x
+            }
+            (None, None) => break,
+        };
+        match out.last_mut() {
+            Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
+        }
+    }
+    out
+}
+
 fn resolve(groups: Vec<Vec<Credit>>) -> Vec<Credit> {
+    let total_in: usize = groups.iter().map(Vec::len).sum();
     let mut covered: Vec<Interval> = Vec::new();
-    let mut out: Vec<Credit> = Vec::new();
+    let mut out: Vec<Credit> = Vec::with_capacity(total_in);
+    let mut added: Vec<Interval> = Vec::new();
     for mut group in groups {
+        if group.is_empty() {
+            continue;
+        }
         group.sort_by(|a, b| a.start.total_cmp(&b.start));
+        added.clear();
+        let mut ci = 0usize;
+        let mut group_end = f64::NEG_INFINITY;
         for c in group {
-            let mut pieces = Vec::new();
-            let mut cur = c.start;
-            let first = covered.partition_point(|iv| iv.1 <= c.start);
-            for &(s, e) in &covered[first..] {
-                if s >= c.end {
-                    break;
+            let mut cur = c.start.max(group_end);
+            if c.end - cur <= EPS {
+                continue;
+            }
+            while ci < covered.len() && covered[ci].1 <= cur {
+                ci += 1;
+            }
+            let mut k = ci;
+            while k < covered.len() && covered[k].0 < c.end {
+                let (cs, ce) = covered[k];
+                if cs - cur > EPS {
+                    out.push(Credit { start: cur, end: cs, project: c.project.clone(), class: c.class });
+                    added.push((cur, cs));
+                    group_end = group_end.max(cs);
                 }
-                if s > cur {
-                    pieces.push((cur, s));
+                cur = cur.max(ce);
+                k += 1;
+            }
+            if c.end - cur > EPS {
+                out.push(Credit { start: cur, end: c.end, project: c.project, class: c.class });
+                added.push((cur, c.end));
+                group_end = group_end.max(c.end);
+            }
+        }
+        if !added.is_empty() {
+            covered = if covered.is_empty() {
+                let mut m: Vec<Interval> = Vec::with_capacity(added.len());
+                for &iv in &added {
+                    match m.last_mut() {
+                        Some(last) if iv.0 <= last.1 => last.1 = last.1.max(iv.1),
+                        _ => m.push(iv),
+                    }
                 }
-                cur = cur.max(e);
-            }
-            if cur < c.end {
-                pieces.push((cur, c.end));
-            }
-            for (s, e) in pieces.into_iter().filter(|(s, e)| e - s > EPS) {
-                let at = covered.partition_point(|iv| iv.0 < s);
-                covered.insert(at, (s, e));
-                out.push(Credit { start: s, end: e, project: c.project.clone(), class: c.class });
-            }
+                m
+            } else {
+                merge_sorted_intervals(&covered, &added)
+            };
         }
     }
     out.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let mut merged: Vec<Credit> = Vec::new();
+    let mut merged: Vec<Credit> = Vec::with_capacity(out.len());
     for c in out {
         match merged.last_mut() {
             Some(l) if l.project == c.project && l.class == c.class && c.start - l.end < EPS => {
@@ -1537,4 +1733,361 @@ fn resolve(groups: Vec<Vec<Credit>>) -> Vec<Credit> {
 
 pub fn total_credit_secs(credits: &[Credit]) -> f64 {
     credits.iter().fold(0.0, |acc, c| acc + (c.end - c.start))
+}
+
+#[cfg(test)]
+mod parity {
+    use super::*;
+
+    const EPOCH: f64 = 1_773_100_800.0;
+    const CLASSES: [Class; 10] = [
+        Class::AgentTerminal,
+        Class::Editor,
+        Class::Testing,
+        Class::BrowserUnknown,
+        Class::Other,
+        Class::Terminal,
+        Class::AgentApp,
+        Class::WebAgent,
+        Class::Docs,
+        Class::Unknown,
+    ];
+    const CREDIT_CLASSES: [CreditClass; 9] = [
+        CreditClass::Typing,
+        CreditClass::Reading,
+        CreditClass::Editing,
+        CreditClass::Terminal,
+        CreditClass::Testing,
+        CreditClass::WebAgent,
+        CreditClass::Docs,
+        CreditClass::Bridge,
+        CreditClass::Trip,
+    ];
+    const PROJECTS: [Option<&str>; 3] = [None, Some("a"), Some("b")];
+    const APPS: [Option<App>; 4] = [None, Some(App::ClaudeDesktop), Some(App::CodexApp), Some(App::Unknown)];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Rng {
+            Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn chance(&mut self, p: f64) -> bool {
+            ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < p
+        }
+
+        fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+            xs[self.below(xs.len())]
+        }
+    }
+
+    // Offsets that land just inside, on and just past EPS, plus ordinary fractions.
+    const NUDGE: [f64; 9] = [0.0, 0.0, 1e-7, EPS * 0.5, EPS, EPS * 1.5, EPS * 2.0, 0.25, 1.0];
+
+    fn pool(rng: &mut Rng, base: f64, n: usize) -> Vec<f64> {
+        let mut t = base;
+        let mut out = Vec::new();
+        while out.len() < n {
+            t += match rng.below(4) {
+                0 => rng.below(5) as f64,
+                1 => rng.below(40) as f64 * 0.25,
+                2 => rng.below(1000) as f64 * 1e-3,
+                _ => rng.below(300) as f64 + (rng.next() >> 11) as f64 / (1u64 << 53) as f64,
+            };
+            out.push(t);
+            if rng.chance(0.5) {
+                out.push(t + rng.pick(&NUDGE));
+            }
+            if rng.chance(0.2) {
+                out.push(t - rng.pick(&NUDGE));
+            }
+        }
+        out.sort_by(|a, b| a.total_cmp(b));
+        out.dedup();
+        out
+    }
+
+    // Sorted, disjoint intervals whose ends come from `pool`, so two lists made from one pool touch and straddle each other.
+    fn list(rng: &mut Rng, pool: &[f64], keep: f64, touch: bool, zero: bool, to_max: bool) -> Vec<Interval> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < pool.len() {
+            if !rng.chance(keep) {
+                i += 1;
+                continue;
+            }
+            let j = i + if zero && rng.chance(0.1) { 0 } else { 1 + rng.below(3) };
+            if j >= pool.len() {
+                if to_max && rng.chance(0.3) {
+                    out.push((pool[i], f64::MAX));
+                }
+                break;
+            }
+            out.push((pool[i], pool[j]));
+            i = if touch && rng.chance(0.5) { j } else { j + 1 };
+            if i == j && out.last().is_some_and(|l| l.0 == l.1) {
+                i = j + 1;
+            }
+        }
+        out
+    }
+
+    fn bits(c: &[Credit]) -> Vec<(u64, u64, Option<String>, CreditClass)> {
+        c.iter().map(|c| (c.start.to_bits(), c.end.to_bits(), c.project.clone(), c.class)).collect()
+    }
+
+    fn ibits(l: &[Interval]) -> Vec<(u64, u64)> {
+        l.iter().map(|i| (i.0.to_bits(), i.1.to_bits())).collect()
+    }
+
+    fn minus_reference(list: &[Interval], holes: &[Interval]) -> Vec<Interval> {
+        list.iter().flat_map(|&(lo, hi)| outside(&within(holes, lo, hi), lo, hi)).collect()
+    }
+
+    fn in_front_reference(spans: &[Span], base: &[Interval], project: Option<&str>, app: Option<App>, lo: f64, hi: f64, v7: bool) -> Vec<Interval> {
+        let first = spans.partition_point(|s| s.end <= lo);
+        let front: Vec<Interval> = spans[first..]
+            .iter()
+            .take_while(|s| s.start < hi)
+            .filter(|s| is_agent(s.class) && fits(s, project, app, v7))
+            .map(|s| (s.start.max(lo), s.end.min(hi)))
+            .collect();
+        meet(&front, &within(base, lo, hi))
+    }
+
+    fn typing_base_reference(presents: &[(f64, f64, Option<u64>)], presence: &[Interval]) -> Vec<Interval> {
+        let mut seconds = Vec::new();
+        for &(lo, hi, bits) in presents {
+            match bits {
+                Some(bits) => {
+                    let start = hi - PRESENT_SECS;
+                    seconds.extend((0..PRESENT_SECS as u32).filter(|i| bits >> i & 1 == 1).map(|i| (start + f64::from(i), start + f64::from(i) + 1.0)));
+                }
+                None => seconds.push((lo, hi)),
+            }
+        }
+        meet(presence, &union(seconds))
+    }
+
+    fn resolve_reference(groups: Vec<Vec<Credit>>) -> Vec<Credit> {
+        let mut covered: Vec<Interval> = Vec::new();
+        let mut out: Vec<Credit> = Vec::new();
+        for mut group in groups {
+            group.sort_by(|a, b| a.start.total_cmp(&b.start));
+            for c in group {
+                let mut pieces = Vec::new();
+                let mut cur = c.start;
+                let first = covered.partition_point(|iv| iv.1 <= c.start);
+                for &(s, e) in &covered[first..] {
+                    if s >= c.end {
+                        break;
+                    }
+                    if s > cur {
+                        pieces.push((cur, s));
+                    }
+                    cur = cur.max(e);
+                }
+                if cur < c.end {
+                    pieces.push((cur, c.end));
+                }
+                for (s, e) in pieces.into_iter().filter(|(s, e)| e - s > EPS) {
+                    let at = covered.partition_point(|iv| iv.0 < s);
+                    covered.insert(at, (s, e));
+                    out.push(Credit { start: s, end: e, project: c.project.clone(), class: c.class });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let mut merged: Vec<Credit> = Vec::new();
+        for c in out {
+            match merged.last_mut() {
+                Some(l) if l.project == c.project && l.class == c.class && c.start - l.end < EPS => {
+                    l.end = l.end.max(c.end)
+                }
+                _ => merged.push(c),
+            }
+        }
+        merged
+    }
+
+    fn bases() -> [f64; 2] {
+        [EPOCH, 0.0]
+    }
+
+    #[test]
+    fn minus_matches_reference() {
+        let mut failed: Vec<(usize, bool, bool, String)> = Vec::new();
+        for seed in 0..40_000u64 {
+            let mut rng = Rng::new(seed);
+            let base = bases()[seed as usize % 2];
+            let n = 4 + rng.below(40);
+            let p = pool(&mut rng, base, n);
+            let (touch, zero) = (rng.chance(0.5), rng.chance(0.3));
+            let keep = 0.3 + 0.6 * rng.below(2) as f64;
+            let a = list(&mut rng, &p, keep, touch, zero, true);
+            let keep = 0.3 + 0.6 * rng.below(2) as f64;
+            let (touch, zero) = (rng.chance(0.5), rng.chance(0.3));
+            let b = list(&mut rng, &p, keep, touch, zero, true);
+            let (new, old) = (minus(&a, &b), minus_reference(&a, &b));
+            if ibits(&new) != ibits(&old) {
+                failed.push((a.len() + b.len(), a.iter().any(|i| i.1 <= i.0), b.is_empty(), format!("seed {seed}\nlist {a:?}\nholes {b:?}\nnew {new:?}\nold {old:?}")));
+            }
+        }
+        failed.sort_by_key(|f| f.0);
+        let clean = failed.iter().filter(|f| !f.1).count();
+        let with_holes = failed.iter().filter(|f| !f.2).count();
+        assert!(
+            failed.is_empty(),
+            "{} failures, {clean} without an empty or inverted interval in the list, {with_holes} with non-empty holes\nsmallest: {}",
+            failed.len(),
+            failed.first().map_or("", |f| f.3.as_str())
+        );
+    }
+
+    #[test]
+    fn resolve_matches_reference() {
+        for seed in 0..40_000u64 {
+            let mut rng = Rng::new(seed);
+            let base = bases()[seed as usize % 2];
+            let n = 4 + rng.below(30);
+            let p = pool(&mut rng, base, n);
+            let heavy = rng.chance(0.3);
+            let groups: Vec<Vec<Credit>> = (0..1 + rng.below(4))
+                .map(|_| {
+                    let n = if heavy { 20 + rng.below(40) } else { rng.below(12) };
+                    let one_project = rng.chance(0.4);
+                    let class = rng.pick(&CREDIT_CLASSES);
+                    (0..n)
+                        .map(|_| {
+                            let i = rng.below(p.len());
+                            let j = if rng.chance(0.15) { i } else { (i + rng.below(6)).min(p.len() - 1) };
+                            let end = if rng.chance(0.03) { f64::MAX } else { p[j] };
+                            Credit {
+                                start: p[i],
+                                end,
+                                project: rng.pick(&PROJECTS).map(str::to_string),
+                                class: if one_project { class } else { rng.pick(&CREDIT_CLASSES) },
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let (new, old) = (resolve(groups.clone()), resolve_reference(groups.clone()));
+            assert_eq!(bits(&new), bits(&old), "seed {seed}\ngroups {groups:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_matches_reference_on_disjoint_credits() {
+        for seed in 0..10_000u64 {
+            let mut rng = Rng::new(seed);
+            let n = 6 + rng.below(40);
+            let p = pool(&mut rng, EPOCH, n);
+            let groups: Vec<Vec<Credit>> = (0..1 + rng.below(3))
+                .map(|_| {
+                    let touch = rng.chance(0.5);
+                    list(&mut rng, &p, 0.5, touch, true, true)
+                        .into_iter()
+                        .map(|(start, end)| Credit { start, end, project: rng.pick(&PROJECTS).map(str::to_string), class: rng.pick(&CREDIT_CLASSES) })
+                        .collect()
+                })
+                .collect();
+            let (new, old) = (resolve(groups.clone()), resolve_reference(groups.clone()));
+            assert_eq!(bits(&new), bits(&old), "seed {seed}\ngroups {groups:?}");
+        }
+    }
+
+    #[test]
+    fn in_front_matches_reference() {
+        for seed in 0..40_000u64 {
+            let mut rng = Rng::new(seed);
+            let base = bases()[seed as usize % 2];
+            let n = 6 + rng.below(40);
+            let p = pool(&mut rng, base, n);
+            let mut starts: Vec<f64> = (0..1 + rng.below(p.len())).map(|_| p[rng.below(p.len())]).collect();
+            starts.sort_by(|a, b| a.total_cmp(b));
+            let focus: Vec<(f64, Class, Option<&str>)> = starts.iter().map(|&t| (t, rng.pick(&CLASSES), rng.pick(&PROJECTS))).collect();
+            let mut app_ts: Vec<f64> = (0..rng.below(4)).map(|_| p[rng.below(p.len())]).collect();
+            app_ts.sort_by(|a, b| a.total_cmp(b));
+            let apps: Vec<(f64, Option<App>)> = app_ts.iter().map(|&t| (t, rng.pick(&APPS))).collect();
+            let spans = focus_spans(&focus, &apps);
+            let keep = 0.3 + 0.6 * rng.below(2) as f64;
+            let touch = rng.chance(0.5);
+            let zero = rng.chance(0.3);
+            let basel = list(&mut rng, &p, keep, touch, zero, true);
+            for _ in 0..4 {
+                let (a, b) = (p[rng.below(p.len())], p[rng.below(p.len())]);
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let (project, app, v7) = (rng.pick(&PROJECTS), rng.pick(&APPS), rng.chance(0.5));
+                let (new, old) = (in_front(&spans, &basel, project, app, lo, hi, v7), in_front_reference(&spans, &basel, project, app, lo, hi, v7));
+                assert_eq!(
+                    ibits(&new),
+                    ibits(&old),
+                    "seed {seed} lo {lo:?} hi {hi:?} project {project:?} app {app:?} v7 {v7}\nfocus {focus:?}\napps {apps:?}\nbase {basel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typing_base_matches_reference() {
+        for seed in 0..40_000u64 {
+            let mut rng = Rng::new(seed);
+            let base = bases()[seed as usize % 2];
+            let n = 6 + rng.below(40);
+            let p = pool(&mut rng, base + 100.0, n);
+            let (touch, zero) = (rng.chance(0.5), rng.chance(0.3));
+            let presence = list(&mut rng, &p, 0.5, touch, zero, true);
+            let presents: Vec<(f64, f64, Option<u64>)> = (0..rng.below(10))
+                .map(|_| {
+                    let hi = p[rng.below(p.len())] + rng.pick(&NUDGE);
+                    let lo = hi - rng.pick(&[0.0, 0.5, 1.0, 20.0, PRESENT_SECS]);
+                    let bits = match rng.below(8) {
+                        0 => None,
+                        1 => Some(u64::MAX),
+                        2 => Some(1 << (59 + rng.below(5))),
+                        3 => Some(rng.next() | (0b111 << 59)),
+                        4 => Some(rng.next() & rng.next()),
+                        5 => Some(0),
+                        6 => Some(((1u64 << 60) - 1) ^ (1 << rng.below(60))),
+                        _ => Some(rng.next()),
+                    };
+                    (lo, hi, bits)
+                })
+                .collect();
+            let (new, old) = (typing_base(&presents, &presence), typing_base_reference(&presents, &presence));
+            assert_eq!(ibits(&new), ibits(&old), "seed {seed}\npresents {presents:?}\npresence {presence:?}");
+        }
+    }
+
+    #[test]
+    fn typing_base_matches_reference_on_every_single_bit_and_run() {
+        let presence = vec![(EPOCH, EPOCH + 1000.0)];
+        let mut masks = vec![0, u64::MAX, (1u64 << 60) - 1, 1 << 60, 1 << 63, 0b1010 << 56, 0xF0F0_F0F0_F0F0_F0F0];
+        masks.extend((0..64).map(|i| 1u64 << i));
+        for len in 1..=64u32 {
+            for at in 0..=(64 - len) {
+                masks.push((if len == 64 { u64::MAX } else { (1u64 << len) - 1 }) << at);
+            }
+        }
+        for frac in [0.0, 0.25, 0.123456, 0.9999] {
+            for &m in &masks {
+                let presents = vec![(EPOCH + 100.0 + frac - PRESENT_SECS, EPOCH + 100.0 + frac, Some(m))];
+                assert_eq!(ibits(&typing_base(&presents, &presence)), ibits(&typing_base_reference(&presents, &presence)), "mask {m:#x} frac {frac}");
+            }
+        }
+    }
 }

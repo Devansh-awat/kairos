@@ -127,6 +127,109 @@ pub fn total_secs(iv: &[Interval]) -> f64 {
     iv.iter().map(|(s, e)| e - s).sum()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OrdF64(f64);
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Disjoint sorted half-open intervals `[start, end)`, coalescing touching or overlapping insertions in O(log n).
+#[derive(Debug, Default, Clone)]
+pub struct IntervalSet {
+    spans: BTreeMap<OrdF64, f64>,
+}
+
+impl IntervalSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Finds uncovered gaps of `[start, end)` strictly longer than `min_len`, inserts those gaps into `self`,
+    /// and writes them into `out` in ascending order.
+    pub fn carve_into(&mut self, start: f64, end: f64, min_len: f64, out: &mut Vec<Interval>) {
+        out.clear();
+        if end <= start {
+            return;
+        }
+        let mut cur = start;
+        if let Some((_, &prev_end)) = self.spans.range(..=OrdF64(start)).next_back() {
+            if prev_end > cur {
+                cur = prev_end;
+            }
+        }
+        if cur < end {
+            use std::ops::Bound::Excluded;
+            for (&OrdF64(s), &e) in self.spans.range((Excluded(OrdF64(start)), Excluded(OrdF64(end)))) {
+                if s > cur && s - cur > min_len {
+                    out.push((cur, s));
+                }
+                if e > cur {
+                    cur = e;
+                    if cur >= end {
+                        break;
+                    }
+                }
+            }
+            if cur < end && end - cur > min_len {
+                out.push((cur, end));
+            }
+        }
+        for &(s, e) in out.iter() {
+            self.insert_disjoint(s, e);
+        }
+    }
+
+    pub fn from_sorted(intervals: &[Interval]) -> Self {
+        let mut spans = BTreeMap::new();
+        for &(s, e) in intervals {
+            spans.insert(OrdF64(s), e);
+        }
+        Self { spans }
+    }
+
+    pub fn into_vec(self) -> Vec<Interval> {
+        self.spans.into_iter().map(|(OrdF64(s), e)| (s, e)).collect()
+    }
+
+    /// Inserts `[s, e)` known to be disjoint from existing interiors, merging with touching neighbors.
+    fn insert_disjoint(&mut self, mut s: f64, mut e: f64) {
+        if let Some((&OrdF64(ps), &pe)) = self.spans.range(..=OrdF64(s)).next_back() {
+            if pe >= s {
+                s = ps;
+                e = e.max(pe);
+            }
+        }
+        let mut remove_next = None;
+        if let Some((&OrdF64(ns), &ne)) = self.spans.range(OrdF64(s)..).find(|(&OrdF64(k), _)| k > s) {
+            if ns <= e {
+                e = e.max(ne);
+                remove_next = Some(OrdF64(ns));
+            }
+        }
+        if let Some(k) = remove_next {
+            self.spans.remove(&k);
+        }
+        self.spans.insert(OrdF64(s), e);
+    }
+}
+
 fn local_date(t: f64) -> NaiveDate {
     Local
         .timestamp_opt(t as i64, 0)

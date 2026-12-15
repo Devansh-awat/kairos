@@ -180,6 +180,7 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
         let fg = current.clone().map(|fg| {
             polls += 1;
             if seen.is_none() || polls % RESCAN == 0 {
+                let scanning = std::time::Instant::now();
                 let p = (hooks.scan)();
                 let terminal = is_terminal(&p.name(fg.pid), &fg.wclass);
                 seen = Some(if terminal {
@@ -188,6 +189,7 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
                 } else {
                     (false, Vec::new(), false)
                 });
+                crate::slow::note("proc_scan", "terminal", scanning);
             }
             let Some((true, sessions, away)) = &seen else { return fg };
             let ttys: Vec<(u64, &[u32], Option<f64>)> =

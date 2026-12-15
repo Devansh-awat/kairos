@@ -9,6 +9,9 @@ mod kwin;
 mod niri;
 mod presence;
 mod procs;
+#[cfg(test)]
+#[path = "../../perf_polls.rs"]
+mod perf_polls;
 mod session;
 mod supervisor;
 mod sway;

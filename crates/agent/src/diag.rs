@@ -46,6 +46,17 @@ impl Rotating {
     }
 }
 
+/// For the timing runs in perf.rs: what writing `lines` through the rotating log file costs (Windows writes every line this way).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn write_for_perf(path: PathBuf, lines: usize) -> std::time::Duration {
+    let mut r = Rotating::open(path, MAX_BYTES).unwrap();
+    let t = std::time::Instant::now();
+    for i in 0..lines {
+        r.line(&format!("kairosd: present project=hackclub/project-1 harness=claude-code n={i}"));
+    }
+    t.elapsed()
+}
+
 static FILE: OnceLock<Mutex<Rotating>> = OnceLock::new();
 
 pub fn init(dir: &Path) {

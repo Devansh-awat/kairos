@@ -27,7 +27,9 @@ pub fn listener_pid(port: u16) -> Option<u32> {
             return *pid;
         }
     }
+    let started = Instant::now();
     let pid = scan(port);
+    crate::slow::note("port_scan", "listener", started);
     if let Ok(mut cache) = CACHE.lock() {
         cache.retain(|(p, _, at)| *p != port && at.elapsed() < TTL);
         if cache.len() >= MAX_CACHED {

@@ -233,7 +233,12 @@ fn handle_request(ctx: &Ctx, mut request: Request) {
             };
             let cors = origin.as_deref().and_then(extension_origin).map(str::to_string);
             match read {
-                Ok(()) if body.len() <= limit => dispatch(ctx, &req, route, &body).with_cors(cors),
+                Ok(()) if body.len() <= limit => {
+                    let started = std::time::Instant::now();
+                    let resp = dispatch(ctx, &req, route, &body).with_cors(cors);
+                    crate::slow::note("api", route.name(), started);
+                    resp
+                }
                 Ok(()) => Resp::error(413, "body too large").with_cors(cors),
                 Err(_) => Resp::error(400, "could not read body").with_cors(cors),
             }
@@ -270,6 +275,19 @@ enum Route {
 }
 
 impl Route {
+    fn name(self) -> &'static str {
+        match self {
+            Route::Status => "status",
+            Route::Tab => "tab",
+            Route::Pause => "pause",
+            Route::Resume => "resume",
+            Route::Heartbeats => "heartbeats",
+            Route::Shadow => "shadow",
+            Route::Today => "today",
+            Route::Preflight => "preflight",
+        }
+    }
+
     fn max_body(self) -> usize {
         match self {
             Route::Heartbeats | Route::Shadow => MAX_HEARTBEAT_BODY,

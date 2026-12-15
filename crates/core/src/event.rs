@@ -507,42 +507,56 @@ fn strip_nul(v: &mut Value) -> bool {
     }
 }
 
-fn canonical(v: &Value, out: &mut String) {
+struct HashWriter<'a>(&'a mut blake3::Hasher);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn canonical(v: &Value, w: &mut HashWriter<'_>) {
+    use std::io::Write;
     match v {
         Value::Object(m) => {
             let mut keys: Vec<&String> = m.keys().collect();
             keys.sort();
-            out.push('{');
+            let _ = w.write_all(b"{");
             for (i, k) in keys.into_iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    let _ = w.write_all(b",");
                 }
-                out.push_str(&Value::String(k.clone()).to_string());
-                out.push(':');
-                canonical(&m[k], out);
+                let _ = serde_json::to_writer(&mut *w, k.as_str());
+                let _ = w.write_all(b":");
+                canonical(&m[k], w);
             }
-            out.push('}');
+            let _ = w.write_all(b"}");
         }
         Value::Array(a) => {
-            out.push('[');
+            let _ = w.write_all(b"[");
             for (i, x) in a.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    let _ = w.write_all(b",");
                 }
-                canonical(x, out);
+                canonical(x, w);
             }
-            out.push(']');
+            let _ = w.write_all(b"]");
         }
-        other => out.push_str(&other.to_string()),
+        other => {
+            let _ = serde_json::to_writer(&mut *w, other);
+        }
     }
 }
 
 fn digest(prev: &str, body: &Value) -> String {
-    let mut text = String::new();
-    canonical(body, &mut text);
     let mut h = blake3::Hasher::new();
     h.update(prev.as_bytes());
-    h.update(text.as_bytes());
+    canonical(body, &mut HashWriter(&mut h));
     h.finalize().to_hex().to_string()
 }
 
@@ -571,23 +585,23 @@ pub fn verify_chain<'a>(
         }
         let broken = |reason: &str| Broken { line: line_no, reason: reason.to_string() };
         let mut body: Value = serde_json::from_str(line).map_err(|_| broken("not valid JSON"))?;
-        let Value::Object(m) = &mut body else {
-            return Err(broken("not a JSON object"));
+        let hash = match &mut body {
+            Value::Object(m) => match m.remove("hash") {
+                Some(Value::String(h)) => h,
+                _ => return Err(broken("missing hash")),
+            },
+            _ => return Err(broken("not a JSON object")),
         };
-        let hash = match m.remove("hash") {
-            Some(Value::String(h)) => h,
-            _ => return Err(broken("missing hash")),
-        };
-        let prev = match m.get("prev") {
-            Some(Value::String(p)) => p.clone(),
+        let prev = match body.get("prev") {
+            Some(Value::String(p)) => p.as_str(),
             _ => return Err(broken("missing prev")),
         };
         if let Some(exp) = &expected {
-            if &prev != exp {
+            if prev != exp.as_str() {
                 return Err(broken("prev does not match the previous event's hash"));
             }
         }
-        if digest(&prev, &body) != hash {
+        if digest(prev, &body) != hash {
             return Err(broken("hash does not match the event contents"));
         }
         expected = Some(hash);
@@ -596,9 +610,27 @@ pub fn verify_chain<'a>(
     Ok(Verified { events, last_hash: expected.unwrap_or_else(|| GENESIS.to_string()) })
 }
 
+pub fn load_events_with(path: &Path, mut f: impl FnMut(Event)) -> std::io::Result<()> {
+    use std::io::BufRead;
+    let file = fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if let Ok(e) = serde_json::from_str::<Event>(line.trim_end()) {
+            f(e);
+        }
+    }
+    Ok(())
+}
+
 pub fn load_events(path: &Path) -> std::io::Result<Vec<Event>> {
-    let text = fs::read_to_string(path)?;
-    Ok(text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+    let mut out = Vec::new();
+    load_events_with(path, |e| out.push(e))?;
+    Ok(out)
 }
 
 pub fn log_files(dir: &Path) -> Vec<std::path::PathBuf> {

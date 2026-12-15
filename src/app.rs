@@ -811,7 +811,7 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
         }
     }
     if OS == "windows" {
-        // The folder picker is the system's: it takes a path in its name field, and Enter picks that folder.
+        // The folder picker is the system's: a path in its name field and Enter go into the folder, a second Enter picks it.
         screenshot(&run.join("picker0.png"));
         person.type_text(&folder.to_string_lossy())?;
         sleep(Duration::from_secs(1));
@@ -819,6 +819,9 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
         person.enter()?;
         sleep(Duration::from_secs(3));
         screenshot(&run.join("picker2.png"));
+        person.enter()?;
+        sleep(Duration::from_secs(3));
+        screenshot(&run.join("picker3.png"));
     } else {
         mac_ax(&run.join("ax-panel.txt"), "");
         person.go_to_folder()?;

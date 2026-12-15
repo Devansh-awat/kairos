@@ -9,7 +9,7 @@ use chrono_tz::Tz;
 use futures_util::{pin_mut, TryStreamExt};
 use kairos_core::credit::{agent_turns, filled_projects, unsettled_labels, Rule, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
 use kairos_core::event::{Event, Kind};
-use kairos_core::union;
+use kairos_core::{union, Interval, IntervalSet};
 use serde_json::Value;
 use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::Transaction;
@@ -77,10 +77,17 @@ fn split(start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> {
 
 /// Runs inside the upload transaction, which holds the device row lock.
 pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64) -> Result<()> {
+    recompute_device_inner(tx, device_id, user_id, from, to, true).await
+}
+
+async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64, update_days: bool) -> Result<()> {
+    let mut phases = crate::util::Phases::new();
     let tz = lock_user(tx, user_id).await?;
+    phases.mark("lock_user");
     // An event that names no project is labeled by its session's edits, which can arrive later (credit_v11), so the
     // credit of an event whose turn or FILL window reaches `from` is stored again from where it begins.
     let (label_cut, label_agent) = unsettled(tx, device_id, from).await?;
+    phases.mark("unsettled");
     let cut = (from - SETTLE).min(label_cut);
     // An agent turn that runs at the cut is rewritten from its start (below), and where it ends depends on every event
     // up to TURN_MAX after it.
@@ -106,48 +113,77 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
     }
     events.sort_by_key(|e| e.0);
     let events: Vec<Event> = events.into_iter().map(|(_, e)| e).collect();
+    let n_events = events.len();
+    phases.mark("load_events");
 
-    let credits: Vec<Piece> = RULE
-        .apply(&events)
-        .into_iter()
-        .filter(|c| c.end > cut)
-        .flat_map(|c| {
-            split(c.start.max(cut), c.end).map(move |(s, e)| Piece { start: s, end: e, project: c.project.clone(), class: c.class.as_str().into() })
-        })
-        .filter(|p| p.end > p.start)
-        .collect();
+    let compute = move || {
+        let mut raw = RULE.apply(&events);
+        raw.retain(|c| c.end > cut && c.end > c.start);
+        raw.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let mut coalesced: Vec<(f64, f64, Option<String>, &'static str)> = Vec::with_capacity(raw.len());
+        for c in raw {
+            let s = c.start.max(cut);
+            let e = c.end;
+            if e <= s {
+                continue;
+            }
+            let cls = c.class.as_str();
+            match coalesced.last_mut() {
+                Some(last) if last.1 == s && last.3 == cls && last.2 == c.project => {
+                    last.1 = last.1.max(e);
+                }
+                _ => coalesced.push((s, e, c.project, cls)),
+            }
+        }
+        let credits: Vec<Piece> = coalesced
+            .into_iter()
+            .flat_map(|(s, e, project, cls)| {
+                split(s, e).map(move |(s, e)| Piece { start: s, end: e, project: project.clone(), class: cls.into() })
+            })
+            .filter(|p| p.end > p.start)
+            .collect();
 
-    let turns: Vec<(Option<String>, (f64, f64))> = agent_turns(&events).into_iter().map(|(iv, project)| (project.map(str::to_string), iv)).collect();
-    // A turn's agent time grows until it ends, which can be up to TURN_MAX after it started, so one that runs at the
-    // cut is stored again from its start.
-    let agent_cut = turns.iter().filter(|(_, (s, e))| *s < cut && *e > cut).map(|(_, (s, _))| *s).fold(cut, f64::min).min(label_agent);
-    let mut runtime: HashMap<Option<String>, Vec<(f64, f64)>> = HashMap::new();
-    for (project, iv) in turns {
-        runtime.entry(project).or_default().push(iv);
-    }
-    let agents: Vec<Piece> = runtime
-        .into_iter()
-        .flat_map(|(project, ivs)| union(ivs).into_iter().map(move |iv| (project.clone(), iv)))
-        .filter(|(_, (_, e))| *e > agent_cut)
-        .flat_map(|(project, (s, e))| {
-            split(s.max(agent_cut), e).map(move |(s, e)| Piece { start: s, end: e, project: project.clone(), class: "agent".into() })
-        })
-        .filter(|p| p.end > p.start)
-        .collect();
+        let turns: Vec<(Option<String>, (f64, f64))> = agent_turns(&events).into_iter().map(|(iv, project)| (project.map(str::to_string), iv)).collect();
+        // A turn's agent time grows until it ends, which can be up to TURN_MAX after it started, so one that runs at the
+        // cut is stored again from its start.
+        let agent_cut = turns.iter().filter(|(_, (s, e))| *s < cut && *e > cut).map(|(_, (s, _))| *s).fold(cut, f64::min).min(label_agent);
+        let mut runtime: HashMap<Option<String>, Vec<(f64, f64)>> = HashMap::new();
+        for (project, iv) in turns {
+            runtime.entry(project).or_default().push(iv);
+        }
+        let agents: Vec<Piece> = runtime
+            .into_iter()
+            .flat_map(|(project, ivs)| union(ivs).into_iter().map(move |iv| (project.clone(), iv)))
+            .filter(|(_, (_, e))| *e > agent_cut)
+            .flat_map(|(project, (s, e))| {
+                split(s.max(agent_cut), e).map(move |(s, e)| Piece { start: s, end: e, project: project.clone(), class: "agent".into() })
+            })
+            .filter(|p| p.end > p.start)
+            .collect();
+        let last_prompt = events.iter().filter(|e| matches!(e.kind, Kind::Prompt { .. }) && e.ts.is_finite()).map(|e| e.ts).fold(f64::NEG_INFINITY, f64::max);
+        (credits, agents, agent_cut, last_prompt)
+    };
+    let (credits, agents, agent_cut, last_prompt) = if n_events > 2000 {
+        tokio::task::spawn_blocking(compute).await?
+    } else {
+        compute()
+    };
 
+    phases.mark("rule");
     // A prompt's label can depend on edits after it, so the tool days reach every prompt loaded.
-    let last_prompt = events.iter().filter(|e| matches!(e.kind, Kind::Prompt { .. }) && e.ts.is_finite()).map(|e| e.ts).fold(f64::NEG_INFINITY, f64::max);
     let mut hi = to.max(cut).max(last_prompt);
     for (table, cut) in [("spans", cut), ("agent_spans", agent_cut)] {
+        let floor = cut - MAX_SPAN;
         let old: Option<f64> = tx
-            .query_one(&format!("SELECT max(end_ts) FROM {table} WHERE device_id = $1 AND end_ts > $2"), &[&device_id, &cut])
+            .query_one(&format!("SELECT max(end_ts) FROM {table} WHERE device_id = $1 AND start_ts >= $3 AND end_ts > $2"), &[&device_id, &cut, &floor])
             .await?
             .get(0);
         hi = hi.max(old.unwrap_or(cut));
         tx.execute(&format!("DELETE FROM {table} WHERE device_id = $1 AND start_ts >= $2"), &[&device_id, &cut]).await?;
-        tx.execute(&format!("UPDATE {table} SET end_ts = $2 WHERE device_id = $1 AND end_ts > $2"), &[&device_id, &cut]).await?;
+        tx.execute(&format!("UPDATE {table} SET end_ts = $2 WHERE device_id = $1 AND start_ts >= $3 AND end_ts > $2"), &[&device_id, &cut, &floor]).await?;
     }
 
+    phases.mark("replace_old_spans");
     let starts: Vec<f64> = credits.iter().map(|p| p.start).collect();
     let ends: Vec<f64> = credits.iter().map(|p| p.end).collect();
     let projects: Vec<Option<&str>> = credits.iter().map(|p| p.project.as_deref()).collect();
@@ -158,6 +194,7 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
         &[&device_id, &user_id, &starts, &ends, &projects, &classes, &RULE.name()],
     )
     .await?;
+    phases.mark("insert_spans");
     let starts: Vec<f64> = agents.iter().map(|p| p.start).collect();
     let ends: Vec<f64> = agents.iter().map(|p| p.end).collect();
     let projects: Vec<Option<&str>> = agents.iter().map(|p| p.project.as_deref()).collect();
@@ -168,8 +205,18 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
     )
     .await?;
 
+    phases.mark("insert_agent_spans");
     hi = credits.iter().chain(&agents).map(|p| p.end).fold(hi, f64::max);
-    rebuild_days(tx, user_id, tz, local_day(tz, agent_cut), local_day(tz, hi)).await
+    let days = if update_days {
+        rebuild_days(tx, user_id, tz, local_day(tz, agent_cut), local_day(tz, hi)).await
+    } else {
+        Ok(())
+    };
+    phases.mark("rebuild_days");
+    if let Some(ms) = phases.slow() {
+        tracing::warn!(device_id, user_id, events = n_events, spans = credits.len(), agent_spans = agents.len(), ms = %format!("{ms:.1}"), steps = %phases, "slow credit recompute");
+    }
+    days
 }
 
 /// credit_v11's labels of events before `from` that a batch starting there can still change: where credit they label begins
@@ -191,6 +238,7 @@ pub async fn lock_user(tx: &Transaction<'_>, user_id: i64) -> Result<Tz> {
 }
 
 pub async fn rebuild_user(pool: &deadpool_postgres::Pool, user_id: i64) -> Result<()> {
+    let started = std::time::Instant::now();
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
     let tz = lock_user(&tx, user_id).await?;
@@ -202,11 +250,14 @@ pub async fn rebuild_user(pool: &deadpool_postgres::Pool, user_id: i64) -> Resul
         )
         .await?;
     for r in &devices {
-        recompute_device(&tx, r.get(0), user_id, r.get(1), r.get(2)).await?;
+        recompute_device_inner(&tx, r.get(0), user_id, r.get(1), r.get(2), false).await?;
     }
     rebuild_all(&tx, user_id, tz).await?;
     tx.execute("UPDATE users SET credit_revision = $2 WHERE id = $1", &[&user_id, &REVISION]).await?;
     tx.commit().await?;
+    if let Some(ms) = crate::util::slow_since(started) {
+        tracing::warn!(user_id, devices = devices.len(), ms = %format!("{ms:.1}"), "slow credit rebuild");
+    }
     Ok(())
 }
 
@@ -249,85 +300,347 @@ pub async fn rebuild_all(tx: &Transaction<'_>, user_id: i64, tz: Tz) -> Result<(
     Ok(())
 }
 
-async fn load(tx: &Transaction<'_>, table: &str, user_id: i64, lo: f64, hi: f64) -> Result<Vec<(i64, Piece)>> {
-    let class = if table == "spans" { "s.class" } else { "'agent'" };
+struct GroupedSpans {
+    meta: Vec<(i64, Option<String>, String)>,
+    items: Vec<(f64, f64, usize)>,
+}
+
+async fn load_grouped(tx: &Transaction<'_>, table: &str, user_id: i64, lo: f64, hi: f64, aliases: &HashMap<String, String>) -> Result<GroupedSpans> {
+    let (select, group_by) = if table == "spans" {
+        ("device_id, project, class, array_agg(start_ts), array_agg(end_ts)", "device_id, project, class")
+    } else {
+        ("device_id, project, 'agent'::text, array_agg(start_ts), array_agg(end_ts)", "device_id, project")
+    };
     let rows = tx
         .query(
             &format!(
-                "SELECT s.device_id, s.start_ts, s.end_ts, COALESCE(a.canonical, s.project), {class} FROM {table} s
-                 LEFT JOIN project_aliases a ON a.user_id = s.user_id AND a.alias = s.project
-                 WHERE s.user_id = $1 AND s.start_ts >= $2 AND s.start_ts < $3 AND s.end_ts > $4"
+                "SELECT {select} FROM {table}
+                 WHERE user_id = $1 AND start_ts >= $2 AND start_ts < $3 AND end_ts > $4
+                 GROUP BY {group_by}"
             ),
             &[&user_id, &(lo - MAX_SPAN), &hi, &lo],
         )
         .await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            let p = Piece { start: r.get::<_, f64>(1).max(lo), end: r.get::<_, f64>(2).min(hi), project: r.get(3), class: r.get(4) };
-            (r.get(0), p)
-        })
-        .filter(|(_, p)| p.end > p.start)
-        .collect())
+    let mut meta = Vec::with_capacity(rows.len());
+    let mut items = Vec::new();
+    for r in &rows {
+        let device_id: i64 = r.get(0);
+        let project: Option<String> = r.get(1);
+        let project = project.map(|p| aliases.get(&p).cloned().unwrap_or(p));
+        let class: String = r.get(2);
+        let starts: Vec<f64> = r.get(3);
+        let ends: Vec<f64> = r.get(4);
+        let idx = meta.len();
+        meta.push((device_id, project, class));
+        items.reserve(starts.len());
+        for (s, e) in starts.into_iter().zip(ends) {
+            let s = s.max(lo);
+            let e = e.min(hi);
+            if e > s {
+                items.push((s, e, idx));
+            }
+        }
+    }
+    Ok(GroupedSpans { meta, items })
 }
 
-/// Earlier groups win, then lower device ids, then projects in name order. Where stored spans start
-/// depends on how uploads cut them up, so it must not decide who gets a second.
-pub(crate) fn carve(mut pieces: Vec<(i64, Piece)>, rank: impl Fn(&Piece) -> usize) -> Vec<(i64, Piece)> {
-    pieces.sort_by(|a, b| {
-        rank(&a.1).cmp(&rank(&b.1)).then(a.0.cmp(&b.0)).then(a.1.project.cmp(&b.1.project)).then(a.1.start.total_cmp(&b.1.start))
-    });
-    let mut covered: Vec<(f64, f64)> = Vec::new();
-    let mut out = Vec::new();
-    for (device, p) in pieces {
-        let mut cur = p.start;
-        let first = covered.partition_point(|iv| iv.1 <= p.start);
-        let mut gaps = Vec::new();
-        for &(s, e) in &covered[first..] {
-            if s >= p.end {
-                break;
+fn merge_sorted_intervals(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
+    let mut out: Vec<Interval> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(&x), Some(&y)) if x.0 <= y.0 => {
+                i += 1;
+                x
             }
-            if s > cur {
-                gaps.push((cur, s));
+            (_, Some(&y)) => {
+                j += 1;
+                y
             }
-            cur = cur.max(e);
-        }
-        if cur < p.end {
-            gaps.push((cur, p.end));
-        }
-        for (s, e) in gaps {
-            let at = covered.partition_point(|iv| iv.0 < s);
-            covered.insert(at, (s, e));
-            out.push((device, Piece { start: s, end: e, ..p.clone() }));
+            (Some(&x), None) => {
+                i += 1;
+                x
+            }
+            (None, None) => break,
+        };
+        match out.last_mut() {
+            Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
         }
     }
     out
 }
 
-fn add_by_day(out: &mut BTreeMap<(NaiveDate, String, String), f64>, tz: Tz, p: &Piece) {
-    let mut t = p.start;
-    while t < p.end {
-        let day = local_day(tz, t);
-        let end = p.end.min(day_start(tz, next_day(day)));
-        let end = if end <= t { p.end } else { end };
-        *out.entry((day, p.project.clone().unwrap_or_default(), p.class.clone())).or_default() += end - t;
-        t = end;
+fn is_disjoint_sorted(pieces: &[(i64, Piece)]) -> bool {
+    let mut prev_end = f64::NEG_INFINITY;
+    for (_, p) in pieces {
+        if p.end <= p.start || p.start < prev_end {
+            return false;
+        }
+        prev_end = p.end;
+    }
+    true
+}
+
+/// Earlier groups win, then lower device ids, then projects in name order. Where stored spans start
+/// depends on how uploads cut them up, so it must not decide who gets a second.
+pub(crate) fn carve(mut pieces: Vec<(i64, Piece)>, rank: impl Fn(&Piece) -> usize) -> Vec<(i64, Piece)> {
+    if pieces.len() <= 1 {
+        return pieces.into_iter().filter(|(_, p)| p.end > p.start).collect();
+    }
+    if is_disjoint_sorted(&pieces) {
+        return pieces;
+    }
+    pieces.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+    if is_disjoint_sorted(&pieces) {
+        return pieces;
+    }
+    let mut by_rank: BTreeMap<usize, Vec<(i64, Piece)>> = BTreeMap::new();
+    for item in pieces {
+        if item.1.end > item.1.start {
+            by_rank.entry(rank(&item.1)).or_default().push(item);
+        }
+    }
+    let mut covered: Vec<Interval> = Vec::new();
+    let mut out = Vec::new();
+    let mut added: Vec<Interval> = Vec::new();
+    let mut gaps: Vec<Interval> = Vec::new();
+    for (_, mut grp) in by_rank {
+        if is_disjoint_sorted(&grp) {
+            added.clear();
+            let mut ci = 0usize;
+            for (device, p) in grp {
+                let mut cur = p.start;
+                while ci < covered.len() && covered[ci].1 <= cur {
+                    ci += 1;
+                }
+                let mut k = ci;
+                let mut pushed = false;
+                while k < covered.len() && covered[k].0 < p.end {
+                    let (cs, ce) = covered[k];
+                    if cs > cur {
+                        out.push((device, Piece { start: cur, end: cs, project: p.project.clone(), class: p.class.clone() }));
+                        added.push((cur, cs));
+                        pushed = true;
+                    }
+                    cur = cur.max(ce);
+                    k += 1;
+                }
+                if p.end > cur {
+                    if !pushed {
+                        out.push((device, Piece { start: cur, end: p.end, ..p }));
+                    } else {
+                        out.push((device, Piece { start: cur, end: p.end, project: p.project, class: p.class }));
+                    }
+                    added.push((cur, p.end));
+                }
+            }
+            if !added.is_empty() {
+                covered = if covered.is_empty() {
+                    let mut m: Vec<Interval> = Vec::with_capacity(added.len());
+                    for &iv in &added {
+                        match m.last_mut() {
+                            Some(last) if iv.0 <= last.1 => last.1 = last.1.max(iv.1),
+                            _ => m.push(iv),
+                        }
+                    }
+                    m
+                } else {
+                    merge_sorted_intervals(&covered, &added)
+                };
+            }
+        } else {
+            grp.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.project.cmp(&b.1.project)).then(a.1.start.total_cmp(&b.1.start)));
+            let mut set = IntervalSet::from_sorted(&covered);
+            for (device, p) in grp {
+                set.carve_into(p.start, p.end, 0.0, &mut gaps);
+                if gaps.len() == 1 {
+                    let (s, e) = gaps[0];
+                    out.push((device, Piece { start: s, end: e, ..p }));
+                } else {
+                    for &(s, e) in &gaps {
+                        out.push((device, Piece { start: s, end: e, ..p.clone() }));
+                    }
+                }
+            }
+            covered = set.into_vec();
+        }
+    }
+    out
+}
+
+pub(crate) fn credit_rank_str(class: &str) -> usize {
+    PRIORITY.iter().position(|c| *c == class).unwrap_or(PRIORITY.len())
+}
+
+fn is_disjoint_sorted_indexed(items: &[(f64, f64, usize)]) -> bool {
+    let mut prev_end = f64::NEG_INFINITY;
+    for &(s, e, _) in items {
+        if e <= s || s < prev_end {
+            return false;
+        }
+        prev_end = e;
+    }
+    true
+}
+
+/// Like `carve`, operating on `(start, end, group_idx)` so callers avoid per-span `String` clones.
+/// Output intervals are pairwise disjoint and sorted by `start`.
+pub(crate) fn carve_indexed<'a>(
+    mut items: Vec<(f64, f64, usize)>,
+    rank: impl Fn(usize) -> usize,
+    device: impl Fn(usize) -> i64,
+    project: impl Fn(usize) -> Option<&'a str>,
+) -> Vec<(f64, f64, usize)> {
+    items.retain(|&(s, e, _)| e > s);
+    if items.len() <= 1 {
+        return items;
+    }
+    if is_disjoint_sorted_indexed(&items) {
+        return items;
+    }
+    // Stable, so spans that tie on everything the carve orders by keep the order they were read in.
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if is_disjoint_sorted_indexed(&items) {
+        return items;
+    }
+    let mut by_rank: BTreeMap<usize, Vec<(f64, f64, usize)>> = BTreeMap::new();
+    for item in items {
+        by_rank.entry(rank(item.2)).or_default().push(item);
+    }
+    let mut covered: Vec<Interval> = Vec::new();
+    let mut out: Vec<(f64, f64, usize)> = Vec::new();
+    let mut added: Vec<Interval> = Vec::new();
+    let mut gaps: Vec<Interval> = Vec::new();
+    for (_, mut grp) in by_rank {
+        if is_disjoint_sorted_indexed(&grp) {
+            added.clear();
+            let mut ci = 0usize;
+            for (start, end, g) in grp {
+                let mut cur = start;
+                while ci < covered.len() && covered[ci].1 <= cur {
+                    ci += 1;
+                }
+                let mut k = ci;
+                while k < covered.len() && covered[k].0 < end {
+                    let (cs, ce) = covered[k];
+                    if cs > cur {
+                        out.push((cur, cs, g));
+                        added.push((cur, cs));
+                    }
+                    cur = cur.max(ce);
+                    k += 1;
+                }
+                if end > cur {
+                    out.push((cur, end, g));
+                    added.push((cur, end));
+                }
+            }
+            if !added.is_empty() {
+                covered = if covered.is_empty() {
+                    let mut m: Vec<Interval> = Vec::with_capacity(added.len());
+                    for &iv in &added {
+                        match m.last_mut() {
+                            Some(last) if iv.0 <= last.1 => last.1 = last.1.max(iv.1),
+                            _ => m.push(iv),
+                        }
+                    }
+                    m
+                } else {
+                    merge_sorted_intervals(&covered, &added)
+                };
+            }
+        } else {
+            grp.sort_by(|a, b| device(a.2).cmp(&device(b.2)).then(project(a.2).cmp(&project(b.2))).then(a.0.total_cmp(&b.0)));
+            let mut set = IntervalSet::from_sorted(&covered);
+            for (start, end, g) in grp {
+                set.carve_into(start, end, 0.0, &mut gaps);
+                for &(s, e) in &gaps {
+                    out.push((s, e, g));
+                }
+            }
+            covered = set.into_vec();
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+fn add_grouped_by_day(
+    out: &mut BTreeMap<(NaiveDate, String, String), f64>,
+    tz: Tz,
+    meta: &[(i64, Option<String>, String)],
+    items: &[(f64, f64, usize)],
+) {
+    let mut by_idx: BTreeMap<(NaiveDate, usize), f64> = BTreeMap::new();
+    let mut cached: Option<(f64, f64, NaiveDate)> = None;
+    for &(start, end, g) in items {
+        let mut t = start;
+        while t < end {
+            let (day, day_end) = match cached {
+                Some((lo, hi, d)) if t >= lo && t < hi => (d, hi),
+                _ => {
+                    let d = local_day(tz, t);
+                    let lo = day_start(tz, d);
+                    let hi = day_start(tz, next_day(d));
+                    if hi > lo {
+                        cached = Some((lo, hi, d));
+                    }
+                    (d, hi)
+                }
+            };
+            let cut = if day_end <= t { end } else { end.min(day_end) };
+            *by_idx.entry((day, g)).or_default() += cut - t;
+            t = cut;
+        }
+    }
+    for ((day, g), secs) in by_idx {
+        let (_, proj, cls) = &meta[g];
+        *out.entry((day, proj.clone().unwrap_or_default(), cls.clone())).or_default() += secs;
     }
 }
 
+#[cfg(test)]
+fn add_by_day(out: &mut BTreeMap<(NaiveDate, String, String), f64>, tz: Tz, p: &Piece) {
+    let meta = [(0i64, p.project.clone(), p.class.clone())];
+    add_grouped_by_day(out, tz, &meta, &[(p.start, p.end, 0)]);
+}
+
 pub(crate) fn credit_rank(p: &Piece) -> usize {
-    PRIORITY.iter().position(|c| *c == p.class).unwrap_or(PRIORITY.len())
+    credit_rank_str(&p.class)
 }
 
 pub async fn rebuild_days(tx: &Transaction<'_>, user_id: i64, tz: Tz, first: NaiveDate, last: NaiveDate) -> Result<()> {
     let lo = day_start(tz, first);
     let hi = day_start(tz, next_day(last));
-    let credit = carve(load(tx, "spans", user_id, lo, hi).await?, credit_rank);
-    let agent = carve(load(tx, "agent_spans", user_id, lo, hi).await?, |_| 0);
-    let mut days = BTreeMap::new();
-    for (_, p) in credit.iter().chain(&agent) {
-        add_by_day(&mut days, tz, p);
-    }
+    let alias_rows = tx.query("SELECT alias, canonical FROM project_aliases WHERE user_id = $1", &[&user_id]).await?;
+    let aliases: HashMap<String, String> = alias_rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let raw_credit = load_grouped(tx, "spans", user_id, lo, hi, &aliases).await?;
+    let raw_agent = load_grouped(tx, "agent_spans", user_id, lo, hi, &aliases).await?;
+    let total_items = raw_credit.items.len() + raw_agent.items.len();
+    let compute = move || {
+        let credit = carve_indexed(
+            raw_credit.items,
+            |g| credit_rank_str(&raw_credit.meta[g].2),
+            |g| raw_credit.meta[g].0,
+            |g| raw_credit.meta[g].1.as_deref(),
+        );
+        let agent = carve_indexed(
+            raw_agent.items,
+            |_| 0,
+            |g| raw_agent.meta[g].0,
+            |g| raw_agent.meta[g].1.as_deref(),
+        );
+        let mut days = BTreeMap::new();
+        add_grouped_by_day(&mut days, tz, &raw_credit.meta, &credit);
+        add_grouped_by_day(&mut days, tz, &raw_agent.meta, &agent);
+        days
+    };
+    let days = if total_items > 4096 {
+        tokio::task::spawn_blocking(compute).await?
+    } else {
+        compute()
+    };
     tx.execute("DELETE FROM user_days WHERE user_id = $1 AND day >= $2 AND day <= $3", &[&user_id, &first, &last]).await?;
     let mut ds = Vec::new();
     let mut projects = Vec::new();
@@ -363,14 +676,22 @@ async fn rebuild_tools(tx: &Transaction<'_>, user_id: i64, tz: Tz, first: NaiveD
     // A copied session log (a fork, a moved or reopened thread, a second device) sends a prompt again with the same
     // time, words and shape, and those rows stay in the chain. Each prompt counts once, as first sent. A prompt that names
     // no project counts under the one its session's edits name (credit_v11), so the edits around it are read too.
-    let rows = tx
-        .query(
-            "SELECT e.device_id, e.kind, e.ts, e.project, e.body FROM events e JOIN devices d ON d.id = e.device_id
-             WHERE d.user_id = $1 AND ((e.kind = 'prompt' AND e.ts >= $2 AND e.ts < $4) OR (e.kind = 'agent_edit' AND e.ts >= $3 AND e.ts < $4))
-             ORDER BY e.device_id, e.seq",
-            &[&user_id, &lo, &(lo - FILL_SECS), &(hi + TURN_MAX_SECS)],
+    let ids: Vec<i64> = tx.query("SELECT id FROM devices WHERE user_id = $1", &[&user_id]).await?.iter().map(|r| r.get(0)).collect();
+    let rows = if ids.is_empty() {
+        Vec::new()
+    } else {
+        tx.query(
+            "SELECT device_id, kind, ts, project, body FROM (
+                 SELECT device_id, seq, kind, ts, project, body FROM events
+                 WHERE device_id = ANY($1) AND kind = 'prompt' AND ts >= $2 AND ts < $4
+                 UNION ALL
+                 SELECT device_id, seq, kind, ts, project, body FROM events
+                 WHERE device_id = ANY($1) AND kind = 'agent_edit' AND ts >= $3 AND ts < $4
+             ) u ORDER BY device_id, seq",
+            &[&ids, &lo, &(lo - FILL_SECS), &(hi + TURN_MAX_SECS)],
         )
-        .await?;
+        .await?
+    };
     let aliases: HashMap<String, String> =
         tx.query("SELECT alias, canonical FROM project_aliases WHERE user_id = $1", &[&user_id]).await?.iter().map(|r| (r.get(0), r.get(1))).collect();
     let mut counts: BTreeMap<(NaiveDate, String, String), i32> = BTreeMap::new();
@@ -462,6 +783,207 @@ mod tests {
         let a = per_project(carve(whole, rank));
         assert_eq!(a, per_project(carve(cut, rank)));
         assert_eq!((a["a"], a["b"]), (100.0, 300.0), "the lower device keeps the shared seconds");
+    }
+
+    // main's carve, kept as the reference the new one must match as a set.
+    fn carve_reference(mut pieces: Vec<(i64, Piece)>, rank: impl Fn(&Piece) -> usize) -> Vec<(i64, Piece)> {
+        pieces.sort_by(|a, b| {
+            rank(&a.1).cmp(&rank(&b.1)).then(a.0.cmp(&b.0)).then(a.1.project.cmp(&b.1.project)).then(a.1.start.total_cmp(&b.1.start))
+        });
+        let mut covered: Vec<(f64, f64)> = Vec::new();
+        let mut out = Vec::new();
+        for (device, p) in pieces {
+            let mut cur = p.start;
+            let first = covered.partition_point(|iv| iv.1 <= p.start);
+            let mut gaps = Vec::new();
+            for &(s, e) in &covered[first..] {
+                if s >= p.end {
+                    break;
+                }
+                if s > cur {
+                    gaps.push((cur, s));
+                }
+                cur = cur.max(e);
+            }
+            if cur < p.end {
+                gaps.push((cur, p.end));
+            }
+            for (s, e) in gaps {
+                let at = covered.partition_point(|iv| iv.0 < s);
+                covered.insert(at, (s, e));
+                out.push((device, Piece { start: s, end: e, ..p.clone() }));
+            }
+        }
+        out
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn chance(&mut self, p: f64) -> bool {
+            ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < p
+        }
+    }
+
+    type Row = (i64, u64, u64, Option<String>, String);
+
+    fn row(device: i64, start: f64, end: f64, project: &Option<String>, class: &str) -> Row {
+        (device, start.to_bits(), end.to_bits(), project.clone(), class.to_string())
+    }
+
+    fn merged(rows: &[Row]) -> BTreeMap<(i64, Option<String>, String), Vec<(u64, u64)>> {
+        let mut out: BTreeMap<(i64, Option<String>, String), Vec<(u64, u64)>> = BTreeMap::new();
+        for r in rows {
+            let v = out.entry((r.0, r.3.clone(), r.4.clone())).or_default();
+            match v.last_mut() {
+                Some(l) if f64::from_bits(l.1) >= f64::from_bits(r.1) => l.1 = l.1.max(r.2),
+                _ => v.push((r.1, r.2)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn carve_and_carve_indexed_match_the_old_carve() {
+        let classes = ["typing", "editing", "terminal", "testing", "reading", "bridge", "trip", "other"];
+        let projs: [Option<&str>; 4] = [None, Some("a"), Some("b"), Some("c")];
+        let nudge = [0.0, 0.0, 1e-7, 5e-7, 1e-6, 1.5e-6, 0.25, 1.0];
+        let mut failed: Vec<(usize, String, &str, bool)> = Vec::new();
+        for seed in 0..30_000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03);
+            let base = if seed % 2 == 0 { 1_773_100_800.0 } else { 0.0 };
+            let mut t = base;
+            let mut pool = Vec::new();
+            for _ in 0..4 + rng.below(40) {
+                t += match rng.below(3) {
+                    0 => rng.below(6) as f64,
+                    1 => rng.below(40) as f64 * 0.25,
+                    _ => rng.below(200) as f64 + (rng.next() >> 11) as f64 / (1u64 << 53) as f64,
+                };
+                pool.push(t);
+                if rng.chance(0.5) {
+                    pool.push(t + nudge[rng.below(nudge.len())]);
+                }
+            }
+            pool.sort_by(|a, b| a.total_cmp(b));
+            pool.dedup();
+            let mode = rng.below(6);
+            let n = rng.below(50);
+            let mut raw: Vec<(i64, f64, f64, Option<String>, String)> = Vec::new();
+            match mode {
+                // all disjoint, sorted or shuffled (the fast paths)
+                1 | 2 => {
+                    let mut i = 0;
+                    while i + 1 < pool.len() && raw.len() < n {
+                        let j = i + 1 + rng.below(2);
+                        if j >= pool.len() {
+                            break;
+                        }
+                        raw.push((1 + rng.below(3) as i64, pool[i], pool[j], projs[rng.below(4)].map(str::to_string), classes[rng.below(classes.len())].to_string()));
+                        i = if rng.chance(0.5) { j } else { j + 1 };
+                    }
+                    if mode == 2 {
+                        for i in (1..raw.len()).rev() {
+                            let k = rng.below(i + 1);
+                            raw.swap(i, k);
+                        }
+                    }
+                }
+                // disjoint inside each class, overlapping across classes
+                3 => {
+                    for class in classes {
+                        let mut i = 0;
+                        while i + 1 < pool.len() && rng.chance(0.9) {
+                            let j = i + 1 + rng.below(3);
+                            if j >= pool.len() {
+                                break;
+                            }
+                            raw.push((1 + rng.below(3) as i64, pool[i], pool[j], projs[rng.below(4)].map(str::to_string), class.to_string()));
+                            i = if rng.chance(0.4) { j } else { j + 1 + rng.below(2) };
+                        }
+                    }
+                }
+                // many pieces on the same few starts across devices and projects
+                4 => {
+                    let starts: Vec<f64> = (0..1 + rng.below(3)).map(|_| pool[rng.below(pool.len())]).collect();
+                    for _ in 0..n {
+                        let s = starts[rng.below(starts.len())];
+                        let e = if rng.chance(0.1) { s } else { s + [1e-7, 1e-6, 2e-6, 0.5, 3.0, 40.0][rng.below(6)] };
+                        raw.push((1 + rng.below(3) as i64, s, e, projs[rng.below(4)].map(str::to_string), classes[rng.below(classes.len())].to_string()));
+                    }
+                }
+                _ => {
+                    for _ in 0..n {
+                        let i = rng.below(pool.len());
+                        let j = if rng.chance(0.15) { i } else { (i + rng.below(8)).min(pool.len() - 1) };
+                        raw.push((1 + rng.below(3) as i64, pool[i], pool[j], projs[rng.below(4)].map(str::to_string), classes[rng.below(classes.len())].to_string()));
+                    }
+                }
+            }
+            let flat_rank = rng.chance(0.2);
+            let rank_piece = |p: &Piece| if flat_rank { 0 } else { credit_rank(p) };
+
+            let pieces: Vec<(i64, Piece)> = raw.iter().map(|(d, s, e, p, c)| (*d, Piece { start: *s, end: *e, project: p.clone(), class: c.clone() })).collect();
+            let mut meta: Vec<(i64, Option<String>, String)> = Vec::new();
+            let mut items: Vec<(f64, f64, usize)> = Vec::new();
+            for (d, s, e, p, c) in &raw {
+                let idx = meta.iter().position(|m| m.0 == *d && m.1 == *p && m.2 == *c).unwrap_or_else(|| {
+                    meta.push((*d, p.clone(), c.clone()));
+                    meta.len() - 1
+                });
+                items.push((*s, *e, idx));
+            }
+
+            let mut want: Vec<Row> = carve_reference(pieces.clone(), rank_piece).iter().map(|(d, p)| row(*d, p.start, p.end, &p.project, &p.class)).collect();
+            let mut got: Vec<Row> = carve(pieces, rank_piece).iter().map(|(d, p)| row(*d, p.start, p.end, &p.project, &p.class)).collect();
+            let idx_out = carve_indexed(
+                items,
+                |g| if flat_rank { 0 } else { credit_rank_str(&meta[g].2) },
+                |g| meta[g].0,
+                |g| meta[g].1.as_deref(),
+            );
+            assert!(idx_out.windows(2).all(|w| w[0].1 <= w[1].0), "seed {seed}: carve_indexed must be sorted and disjoint");
+            let mut got_idx: Vec<Row> = idx_out.iter().map(|&(s, e, g)| row(meta[g].0, s, e, &meta[g].1, &meta[g].2)).collect();
+            want.sort();
+            got.sort();
+            got_idx.sort();
+            if got != want {
+                failed.push((raw.len(), format!("carve seed {seed} mode {mode} flat_rank {flat_rank}\ninput {raw:?}"), "carve", flat_rank));
+            }
+            if got_idx != want {
+                let same_coverage = merged(&got_idx) == merged(&want);
+                failed.push((
+                    raw.len(),
+                    format!("carve_indexed seed {seed} mode {mode} flat_rank {flat_rank} same coverage per key {same_coverage}\ninput {raw:?}"),
+                    "carve_indexed",
+                    flat_rank,
+                ));
+            }
+        }
+        failed.sort_by_key(|f| f.0);
+        let count = |who: &str, flat: bool| failed.iter().filter(|f| f.2 == who && f.3 == flat).count();
+        let real = failed.iter().find(|f| !f.3).map_or("", |f| f.1.as_str());
+        assert!(
+            failed.is_empty(),
+            "failures: carve flat {} real {}, carve_indexed flat {} real {}\nsmallest: {}\nsmallest with the real rank: {real}",
+            count("carve", true),
+            count("carve", false),
+            count("carve_indexed", true),
+            count("carve_indexed", false),
+            failed.first().map_or("", |f| f.1.as_str())
+        );
     }
 
     #[test]

@@ -119,8 +119,19 @@ impl Inputs<'_> {
 }
 
 pub fn detect(i: &Inputs) -> Vec<Signal> {
-    let mut out: Vec<Signal> =
-        [long_day(i), unbroken_input(i), overlap(i), no_output(i), commit_dates(i), blind_device(i), late_upload(i)].into_iter().flatten().collect();
+    let dev_credit = device_credit(i.spans);
+    let mut out: Vec<Signal> = [
+        long_day_from(i.tz, dev_credit.values().flat_map(|v| v.iter().copied())),
+        unbroken_input(i),
+        overlap_from(i, &dev_credit),
+        no_output(i),
+        commit_dates(i),
+        blind_device_from(i, &dev_credit),
+        late_upload_from(i, &dev_credit),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     out.sort_by_key(|s| s.level);
     out
 }
@@ -177,8 +188,8 @@ fn device_credit(spans: &[&Span]) -> BTreeMap<i64, Vec<Interval>> {
     per.into_iter().map(|(d, iv)| (d, union(iv))).collect()
 }
 
-fn long_day(i: &Inputs) -> Option<Signal> {
-    let days = by_day(i.tz, i.spans.iter().map(|s| (s.start, s.end)));
+fn long_day_from(tz: Tz, spans: impl IntoIterator<Item = Interval>) -> Option<Signal> {
+    let days = by_day(tz, spans);
     let evidence = days
         .into_iter()
         .map(|(d, iv)| (d, total_secs(&iv)))
@@ -207,10 +218,13 @@ fn unbroken_input(i: &Inputs) -> Option<Signal> {
     )
 }
 
-fn overlaps(spans: &[&Span]) -> Vec<(f64, f64, BTreeSet<i64>)> {
+fn overlaps_from(dev_credit: &BTreeMap<i64, Vec<Interval>>) -> Vec<(f64, f64, BTreeSet<i64>)> {
+    if dev_credit.len() < 2 {
+        return Vec::new();
+    }
     let mut edges: Vec<(f64, bool, i64)> = Vec::new();
-    for (d, iv) in device_credit(spans) {
-        for (s, e) in iv {
+    for (&d, iv) in dev_credit {
+        for &(s, e) in iv {
             edges.push((s, true, d));
             edges.push((e, false, d));
         }
@@ -234,9 +248,9 @@ fn overlaps(spans: &[&Span]) -> Vec<(f64, f64, BTreeSet<i64>)> {
     out
 }
 
-fn overlap(i: &Inputs) -> Option<Signal> {
+fn overlap_from(i: &Inputs, dev_credit: &BTreeMap<i64, Vec<Interval>>) -> Option<Signal> {
     let mut days: BTreeMap<NaiveDate, (f64, f64, BTreeSet<i64>)> = BTreeMap::new();
-    for (s, e, devs) in overlaps(i.spans) {
+    for (s, e, devs) in overlaps_from(dev_credit) {
         for (day, iv) in by_day(i.tz, [(s, e)]) {
             let entry = days.entry(day).or_insert((0.0, f64::INFINITY, BTreeSet::new()));
             entry.0 += total_secs(&iv);
@@ -261,9 +275,9 @@ fn overlap(i: &Inputs) -> Option<Signal> {
     )
 }
 
-fn blind_device(i: &Inputs) -> Option<Signal> {
+fn blind_device_from(i: &Inputs, dev_credit: &BTreeMap<i64, Vec<Interval>>) -> Option<Signal> {
     let mut evidence = Vec::new();
-    for (device, credit) in device_credit(i.spans) {
+    for (&device, credit) in dev_credit {
         let mut reports: Vec<&Backends> = i.facts.backends.iter().filter(|b| b.device_id == device).collect();
         reports.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         // Before its first report a device's backends are unknown, which can't be checked either.
@@ -280,7 +294,7 @@ fn blind_device(i: &Inputs) -> Option<Signal> {
         let mut first_day = None;
         let mut why: Vec<String> = Vec::new();
         for ((s, e), reason) in blind {
-            let part = clip(&credit, s, e);
+            let part = clip(credit, s, e);
             let t = total_secs(&part);
             if t > 0.0 {
                 secs += t;
@@ -311,8 +325,7 @@ fn or_none(s: &str) -> &str {
     }
 }
 
-fn late_upload(i: &Inputs) -> Option<Signal> {
-    let credit = device_credit(i.spans);
+fn late_upload_from(i: &Inputs, credit: &BTreeMap<i64, Vec<Interval>>) -> Option<Signal> {
     let mut batches: Vec<&LateBatch> = i.facts.late.iter().collect();
     batches.sort_by(|a, b| a.device_id.cmp(&b.device_id).then(a.first.total_cmp(&b.first)));
     let mut stretches: Vec<(i64, f64, f64, f64, f64)> = Vec::new();
@@ -423,15 +436,19 @@ fn commit_dates(i: &Inputs) -> Option<Signal> {
     )
 }
 
-const PRESENCE_RUNS: &str = "
-    SELECT device_id, min(ts), max(ts) FROM (
-        SELECT device_id, ts, kind, sum(brk) OVER (PARTITION BY device_id ORDER BY ts, seq) AS run FROM (
-            SELECT device_id, seq, ts, kind,
-                   CASE WHEN kind = 'present' AND lag(kind) OVER w = 'present' AND ts - lag(ts) OVER w <= $4 THEN 0 ELSE 1 END AS brk
-            FROM events WHERE device_id = ANY($1) AND kind IN ('present', 'idle') AND ts >= $2 AND ts < $3
-            WINDOW w AS (PARTITION BY device_id ORDER BY ts, seq)
-        ) a
-    ) b WHERE kind = 'present' GROUP BY device_id, run ORDER BY 2 LIMIT $5";
+const PRESENT_TS: &str = "
+    SELECT device_id, array_agg(ts ORDER BY ts) FROM events
+    WHERE device_id = ANY($1) AND kind = 'present' AND ts >= $2 AND ts < $3
+    GROUP BY device_id ORDER BY device_id";
+
+// `before` counts the presents of the same device and ts with a lower seq, which says where an idle that shares its ts
+// with presents falls in the (ts, seq) order the runs are cut by.
+const IDLE_TS: &str = "
+    SELECT device_id, array_agg(ts ORDER BY ts, seq), array_agg(before ORDER BY ts, seq) FROM (
+        SELECT i.device_id, i.ts, i.seq,
+               (SELECT count(*) FROM events p WHERE p.device_id = i.device_id AND p.kind = 'present' AND p.ts = i.ts AND p.seq < i.seq) AS before
+        FROM events i WHERE i.device_id = ANY($1) AND i.kind = 'idle' AND i.ts >= $2 AND i.ts < $3
+    ) x GROUP BY device_id ORDER BY device_id";
 
 const BACKENDS: &str = "
     SELECT device_id, ts, COALESCE(body->>'focus', ''), COALESCE(body->>'idle', '') FROM events
@@ -448,11 +465,6 @@ const LATE: &str = "
     WHERE device_id = ANY($1) AND ts >= $2 AND ts < $3 AND extract(epoch FROM received_at) - ts > $4
     GROUP BY device_id, received_at ORDER BY 3 LIMIT $5";
 
-const SAVES: &str = "
-    SELECT COALESCE(a.canonical, e.project), count(*) FROM events e
-    LEFT JOIN project_aliases a ON a.user_id = $4 AND a.alias = e.project
-    WHERE e.device_id = ANY($1) AND e.kind = 'file_save' AND e.ts >= $2 AND e.ts < $3 AND e.project IS NOT NULL GROUP BY 1";
-
 const COMMITS: &str = concat!("SELECT project, count(*) FROM ", canon_commits!(), " c WHERE ts >= $2 AND ts < $3 GROUP BY project");
 
 // Commits made on a device (not pulled or rebased). `git_date_off` has the last word on which date counts.
@@ -464,26 +476,133 @@ const DATED: &str = concat!("
            OR (c.via IN ('commit', 'revert') AND (c.authored_at < c.not_before - $4 OR c.authored_at > c.ts + $5)))
     ORDER BY c.ts, c.sha LIMIT $6");
 
-pub async fn load(st: &St, user_id: i64, devices: &[i64], (start, end): (f64, f64)) -> Res<Facts> {
+#[derive(Clone, Copy)]
+pub struct LoadOptions<'a> {
+    pub include_late: bool,
+    pub include_output: bool,
+    /// Preloaded sorted `present` event timestamps per device covering `[start, end + PRESENT_EVERY)`.
+    pub presents: Option<&'a [(i64, Vec<f64>)]>,
+}
+
+impl Default for LoadOptions<'_> {
+    fn default() -> Self {
+        Self { include_late: true, include_output: true, presents: None }
+    }
+}
+
+fn merge_presence_runs(presents: &[(i64, Vec<f64>)], idles: &HashMap<i64, (Vec<f64>, Vec<i64>)>) -> Vec<Presence> {
+    let mut presence: Vec<Presence> = Vec::new();
+    for (dev, p_ts) in presents {
+        let cuts: Vec<usize> = idles.get(dev).map_or_else(Vec::new, |(ts, before)| {
+            ts.iter()
+                .zip(before)
+                .map(|(&t, &n)| {
+                    let (lo, hi) = (p_ts.partition_point(|&p| p < t), p_ts.partition_point(|&p| p <= t));
+                    (lo + n as usize).min(hi)
+                })
+                .collect()
+        });
+        let mut ci = 0usize;
+        let mut cur: Option<(f64, f64)> = None;
+        for (k, &ts) in p_ts.iter().enumerate() {
+            let mut cut = false;
+            while ci < cuts.len() && cuts[ci] <= k {
+                cut = true;
+                ci += 1;
+            }
+            if cut {
+                if let Some((s, e)) = cur.take() {
+                    presence.push(Presence { device_id: *dev, start: s - PRESENT_EVERY, end: e });
+                }
+            }
+            match cur {
+                Some((s, e)) if ts - e <= PRESENT_GAP => cur = Some((s, ts)),
+                prev => {
+                    if let Some((s, e)) = prev {
+                        presence.push(Presence { device_id: *dev, start: s - PRESENT_EVERY, end: e });
+                    }
+                    cur = Some((ts, ts));
+                }
+            }
+        }
+        if let Some((s, e)) = cur {
+            presence.push(Presence { device_id: *dev, start: s - PRESENT_EVERY, end: e });
+        }
+    }
+    presence.sort_by(|a, b| a.start.total_cmp(&b.start));
+    presence.truncate(MAX_ROWS as usize);
+    presence
+}
+
+pub async fn load_with(st: &St, user_id: i64, devices: &[i64], (start, end): (f64, f64), opts: LoadOptions<'_>) -> Res<Facts> {
     let c = st.pool.get().await?;
-    let (presence, backends, late, saves, commits, dated) = tokio::try_join!(
-        async { c.query(PRESENCE_RUNS, &[&devices, &start, &(end + PRESENT_EVERY), &PRESENT_GAP, &MAX_ROWS]).await },
-        async { c.query(BACKENDS, &[&devices, &start, &end, &(start - BACKENDS_LOOKBACK), &MAX_ROWS]).await },
-        async { c.query(LATE, &[&devices, &start, &end, &LATE_UPLOAD, &MAX_ROWS]).await },
-        async { c.query(SAVES, &[&devices, &start, &end, &user_id]).await },
-        async { c.query(COMMITS, &[&user_id, &start, &end]).await },
+    let end_p = end + PRESENT_EVERY;
+    let (aliases, present_rows, idle_rows, backends, late, save_rows, commits, dated) = tokio::try_join!(
         async {
-            c.query(DATED, &[&user_id, &start, &end, &DATED_BEHIND, &DATED_AHEAD, &MAX_ROWS]).await
+            if opts.include_output {
+                crate::aliases::map(&c, user_id).await
+            } else {
+                Ok(HashMap::new())
+            }
         },
+        async {
+            if opts.presents.is_none() {
+                c.query(PRESENT_TS, &[&devices, &start, &end_p]).await.map_err(anyhow::Error::from)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        async { c.query(IDLE_TS, &[&devices, &start, &end_p]).await.map_err(anyhow::Error::from) },
+        async { c.query(BACKENDS, &[&devices, &start, &end, &(start - BACKENDS_LOOKBACK), &MAX_ROWS]).await.map_err(anyhow::Error::from) },
+        async {
+            if opts.include_late {
+                c.query(LATE, &[&devices, &start, &end, &LATE_UPLOAD, &MAX_ROWS]).await.map_err(anyhow::Error::from)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        async {
+            if opts.include_output {
+                c.query(
+                    "SELECT project, count(*) FROM events WHERE device_id = ANY($1) AND kind = 'file_save' AND ts >= $2 AND ts < $3 AND project IS NOT NULL GROUP BY 1",
+                    &[&devices, &start, &end],
+                )
+                .await
+                .map_err(anyhow::Error::from)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        async {
+            if opts.include_output {
+                c.query(COMMITS, &[&user_id, &start, &end]).await.map_err(anyhow::Error::from)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        async { c.query(DATED, &[&user_id, &start, &end, &DATED_BEHIND, &DATED_AHEAD, &MAX_ROWS]).await.map_err(anyhow::Error::from) },
     )?;
+    let mut saves: HashMap<String, i64> = HashMap::new();
+    for r in &save_rows {
+        let p: String = r.get(0);
+        let canon = aliases.get(&p).cloned().unwrap_or(p);
+        *saves.entry(canon).or_default() += r.get::<_, i64>(1);
+    }
+    let idles: HashMap<i64, (Vec<f64>, Vec<i64>)> = idle_rows.iter().map(|r| (r.get(0), (r.get(1), r.get(2)))).collect();
+    let owned_presents: Vec<(i64, Vec<f64>)>;
+    let presents: &[(i64, Vec<f64>)] = match opts.presents {
+        Some(p) => p,
+        None => {
+            owned_presents = present_rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            &owned_presents
+        }
+    };
+    let presence = merge_presence_runs(presents, &idles);
     Ok(Facts {
-        presence: presence
-            .iter()
-            .map(|r| Presence { device_id: r.get(0), start: r.get::<_, f64>(1) - PRESENT_EVERY, end: r.get(2) })
-            .collect(),
+        presence,
         backends: backends.iter().map(|r| Backends { device_id: r.get(0), ts: r.get(1), focus: r.get(2), idle: r.get(3) }).collect(),
         late: late.iter().map(|r| LateBatch { device_id: r.get(0), received: r.get(1), first: r.get(2), last: r.get(3) }).collect(),
-        saves: saves.iter().map(|r| (r.get(0), r.get(1))).collect(),
+        saves,
         commits: commits.iter().map(|r| (r.get(0), r.get(1))).collect(),
         dated: dated
             .iter()
@@ -496,6 +615,10 @@ pub async fn load(st: &St, user_id: i64, devices: &[i64], (start, end): (f64, f6
     })
 }
 
+pub async fn load(st: &St, user_id: i64, devices: &[i64], window: (f64, f64)) -> Res<Facts> {
+    load_with(st, user_id, devices, window, LoadOptions::default()).await
+}
+
 pub async fn for_user(st: &St, user_id: i64, tz: Tz, window: (f64, f64)) -> Res<Vec<Signal>> {
     let devices: HashMap<i64, String> = {
         let c = st.pool.get().await?;
@@ -505,6 +628,42 @@ pub async fn for_user(st: &St, user_id: i64, tz: Tz, window: (f64, f64)) -> Res<
     let (pieces, facts) = tokio::try_join!(load_pieces(st, user_id, window.0, window.1), load(st, user_id, &ids, window))?;
     let spans: Vec<&Span> = pieces.iter().map(|p| &p.span).collect();
     Ok(detect(&Inputs { tz, devices: &devices, spans: &spans, facts: &facts }))
+}
+
+/// Like `for_user`, reusing spans and devices already loaded by the caller.
+pub async fn for_user_with(st: &St, user_id: i64, tz: Tz, window: (f64, f64), devices: &HashMap<i64, String>, spans: &[&Span]) -> Res<Vec<Signal>> {
+    let ids: Vec<i64> = devices.keys().copied().collect();
+    let facts = load(st, user_id, &ids, window).await?;
+    Ok(detect(&Inputs { tz, devices, spans, facts: &facts }))
+}
+
+/// Detects signals from precomputed per-device unioned credit intervals and optional load options.
+/// Skips `no_output` when `opts.include_output` is false and `late_upload` when `opts.include_late` is false.
+pub async fn for_user_from_intervals(
+    st: &St,
+    user_id: i64,
+    tz: Tz,
+    window: (f64, f64),
+    devices: &HashMap<i64, String>,
+    dev_credit: &BTreeMap<i64, Vec<Interval>>,
+    opts: LoadOptions<'_>,
+) -> Res<Vec<Signal>> {
+    let ids: Vec<i64> = devices.keys().copied().collect();
+    let facts = load_with(st, user_id, &ids, window, opts).await?;
+    let i = Inputs { tz, devices, spans: &[], facts: &facts };
+    let mut out: Vec<Signal> = [
+        long_day_from(tz, dev_credit.values().flat_map(|v| v.iter().copied())),
+        unbroken_input(&i),
+        overlap_from(&i, dev_credit),
+        commit_dates(&i),
+        blind_device_from(&i, dev_credit),
+        if opts.include_late { late_upload_from(&i, dev_credit) } else { None },
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    out.sort_by_key(|s| s.level);
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -139,16 +139,17 @@ async fn write(st: &St, user_id: i64, out: &mut Out) -> Result<()> {
     let params: [&(dyn ToSql + Sync); 1] = [&user_id];
     for (key, sql) in SECTIONS {
         out.push(&format!(",\"{key}\":[")).await?;
-        let rows = tx.query_raw(*sql, params.iter().map(|p| *p as &dyn ToSql)).await?;
+        let text_sql = format!("SELECT r::text FROM ({sql}) AS t(r)");
+        let rows = tx.query_raw(&text_sql, params.iter().map(|p| *p as &dyn ToSql)).await?;
         pin_mut!(rows);
         let mut first = true;
         while let Some(row) = rows.next().await {
-            let v: Value = row?.get(0);
+            let s: String = row?.get(0);
             if !first {
                 out.push(",").await?;
             }
             first = false;
-            out.push(&v.to_string()).await?;
+            out.push(&s).await?;
         }
         out.push("]").await?;
     }

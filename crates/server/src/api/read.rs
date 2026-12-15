@@ -13,7 +13,7 @@ use kairos_core::{total_secs, union, Interval};
 use serde_json::{json, Value};
 
 use crate::aliases;
-use crate::api::stats::{by, hidden_projects, languages, load_carved, Span};
+use crate::api::stats::{hidden_projects, languages, load_carved_groups, load_carved_totals};
 use crate::auth::{User, USER_COLUMNS};
 use crate::credit::MAX_SPAN;
 use crate::hackatime::{self, Person, Status, MAX_PROJECTS};
@@ -442,60 +442,27 @@ pub(crate) fn counts(project: Option<&str>, projects: Option<&[String]>, hidden:
     project.is_some_and(|p| !hidden.contains(p) && projects.is_none_or(|l| l.iter().any(|x| x == p)))
 }
 
-async fn credited(
-    st: &St,
-    user_id: i64,
-    (start, end): (f64, f64),
-    projects: Option<&[String]>,
-    hidden: &HashSet<String>,
-    keep: impl Fn(&str) -> bool,
-) -> Res<Vec<Span>> {
-    Ok(load_carved(st, user_id, start, end)
-        .await?
-        .into_iter()
-        .filter(|s| s.end > s.start && keep(&s.class))
-        .filter(|s| counts(s.project.as_deref(), projects, hidden))
-        .collect())
-}
-
-fn intervals(spans: &[Span]) -> Vec<Interval> {
-    union(spans.iter().map(|s| (s.start, s.end)).collect())
-}
-
-pub(crate) fn carve(spans: &[&Span]) -> Vec<(String, f64)> {
-    let mut classes: Vec<&str> = CLASS_ORDER.to_vec();
-    for s in spans {
-        if !classes.contains(&s.class.as_str()) {
-            classes.push(&s.class);
-        }
-    }
-    let mut covered: Vec<Interval> = Vec::new();
-    let mut out = Vec::new();
-    for class in classes {
-        let own: Vec<Interval> = spans.iter().filter(|s| s.class == class).map(|s| (s.start, s.end)).collect();
-        if own.is_empty() {
-            continue;
-        }
-        let before = total_secs(&covered);
-        covered = union(covered.into_iter().chain(own).collect());
-        out.push((class.to_string(), total_secs(&covered) - before));
-    }
-    out
-}
-
 async fn agent_seconds(st: &St, user_id: i64, (start, end): (f64, f64), projects: Option<&[String]>, hidden: &HashSet<String>) -> Res<f64> {
     let c = st.pool.get().await?;
-    let rows = c
-        .query(
-            "SELECT s.start_ts, s.end_ts, COALESCE(a.canonical, s.project) FROM agent_spans s
-             LEFT JOIN project_aliases a ON a.user_id = s.user_id AND a.alias = s.project
-             WHERE s.user_id = $1 AND s.start_ts >= $2 AND s.start_ts < $3 AND s.end_ts > $4",
-            &[&user_id, &(start - MAX_SPAN), &end, &start],
-        )
-        .await?;
+    let (aliases, rows) = tokio::try_join!(
+        async { aliases::map(&c, user_id).await },
+        async {
+            c.query(
+                "SELECT start_ts, end_ts, project FROM agent_spans
+                 WHERE user_id = $1 AND start_ts >= $2 AND start_ts < $3 AND end_ts > $4",
+                &[&user_id, &(start - MAX_SPAN), &end, &start],
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        }
+    )?;
     let iv = rows
         .iter()
-        .filter(|r| counts(r.get(2), projects, hidden))
+        .filter(|r| {
+            let p: Option<&str> = r.get(2);
+            let canon = p.map(|s| aliases.get(s).map(String::as_str).unwrap_or(s));
+            counts(canon, projects, hidden)
+        })
         .map(|r| (r.get::<_, f64>(0).max(start), r.get::<_, f64>(1).min(end)))
         .filter(|(s, e)| e > s)
         .collect();
@@ -556,11 +523,34 @@ async fn stats(
         } else {
             (start.unwrap_or_else(|| years_ago(10)), end.unwrap_or_else(next_midnight))
         };
-        let keep = |class: &str| not_ai(class) && cats.as_ref().is_none_or(|c| c.iter().any(|x| x == category(class)));
-        let spans = credited(&st, u.id, win, projects.as_deref(), &hidden, keep).await?;
+        let keep_cls = |class: &str| not_ai(class) && cats.as_ref().is_none_or(|c| c.iter().any(|x| x == category(class)));
         // Hackatime's spans carry no category, so a category filter leaves its time out.
         let ht = if cats.is_some() || no_ai { skip(ht, Status::CategoryFilter) } else { ht };
-        let mut iv = intervals(&spans);
+        if !matches!(ht, Some(Ok(_))) {
+            if let Some(totals) = load_carved_totals(&st, u.id, win.0, win.1).await? {
+                let secs: f64 = totals
+                    .iter()
+                    .filter(|g| keep_cls(&g.class) && counts(g.project.as_deref(), projects.as_deref(), &hidden))
+                    .map(|g| g.seconds)
+                    .sum();
+                let extra = match &ht {
+                    Some(Err(why)) => Some((0, *why)),
+                    _ => None,
+                };
+                let mut body = json!({ "total_seconds": secs.round() as i64 });
+                if let Some(split) = split_json(extra) {
+                    body["kairos"] = split;
+                }
+                return Ok(Json(body).into_response());
+            }
+        }
+        let carved = load_carved_groups(&st, u.id, win.0, win.1).await?;
+        let keep: Vec<bool> = carved
+            .groups
+            .iter()
+            .map(|g| keep_cls(&g.class) && counts(g.project.as_deref(), projects.as_deref(), &hidden))
+            .collect();
+        let mut iv = carved.merged_intervals(&keep);
         let extra = add_unseen(&st, u.id, &ht, win, named.as_deref(), &mut iv).await?;
         let mut body = json!({ "total_seconds": total_secs(&iv).round() as i64 });
         if let Some(split) = split_json(extra) {
@@ -570,12 +560,78 @@ async fn stats(
     }
 
     let win = (start.unwrap_or_else(|| years_ago(10)).floor(), end.map_or(next_midnight() - 1.0, f64::floor));
-    let spans = credited(&st, u.id, win, projects.as_deref(), &hidden, not_ai).await?;
-    let credit = intervals(&spans);
     let ht = if no_ai { skip(ht, Status::CategoryFilter) } else { ht };
-    let mut all = credit.clone();
-    let extra = add_unseen(&st, u.id, &ht, win, named.as_deref(), &mut all).await?;
-    let total = total_secs(&all).round() as i64;
+    let want_langs = features.iter().any(|f| f == "languages");
+    let has_lang_beats = if want_langs && !matches!(ht, Some(Ok(_))) {
+        let c = st.pool.get().await?;
+        c.query_one(
+            "SELECT EXISTS (SELECT 1 FROM heartbeats WHERE user_id = $1 AND time >= $2 AND time < $3 AND language IS NOT NULL)",
+            &[&u.id, &(win.0 - HEARTBEAT_TIMEOUT), &win.1],
+        )
+        .await?
+        .get::<_, bool>(0)
+    } else {
+        want_langs
+    };
+    let fast_totals = if !matches!(ht, Some(Ok(_))) && !has_lang_beats {
+        load_carved_totals(&st, u.id, win.0, win.1).await?
+    } else {
+        None
+    };
+
+    let (credit, extra, total, by_project_base, by_class_list) = if let Some(totals) = fast_totals {
+        let mut secs_total = 0.0;
+        let mut by_project: BTreeMap<String, f64> = BTreeMap::new();
+        let mut by_class: HashMap<String, f64> = HashMap::new();
+        let mut classes: Vec<String> = CLASS_ORDER.iter().map(|s| (*s).to_string()).collect();
+        for g in &totals {
+            if !not_ai(&g.class) || !counts(g.project.as_deref(), projects.as_deref(), &hidden) {
+                continue;
+            }
+            if !classes.iter().any(|c| c == &g.class) {
+                classes.push(g.class.clone());
+            }
+            if g.seconds > 0.0 {
+                secs_total += g.seconds;
+                *by_project.entry(g.project.clone().unwrap_or_default()).or_default() += g.seconds;
+                *by_class.entry(g.class.clone()).or_default() += g.seconds;
+            }
+        }
+        let carved: Vec<(String, f64)> = classes.into_iter().filter_map(|c| by_class.remove(&c).map(|s| (c, s))).collect();
+        let extra = match &ht {
+            Some(Err(why)) => Some((0, *why)),
+            _ => None,
+        };
+        (Vec::new(), extra, secs_total.round() as i64, by_project, carved)
+    } else {
+        let carved_groups = load_carved_groups(&st, u.id, win.0, win.1).await?;
+        let keep: Vec<bool> = carved_groups
+            .groups
+            .iter()
+            .map(|g| not_ai(&g.class) && counts(g.project.as_deref(), projects.as_deref(), &hidden))
+            .collect();
+        let credit = carved_groups.merged_intervals(&keep);
+        let group_secs = carved_groups.group_seconds(&keep);
+        let mut all = credit.clone();
+        let extra = add_unseen(&st, u.id, &ht, win, named.as_deref(), &mut all).await?;
+        let total = total_secs(&all).round() as i64;
+        let mut by_project: BTreeMap<String, f64> = BTreeMap::new();
+        let mut by_class: HashMap<&str, f64> = HashMap::new();
+        for (g, &s) in carved_groups.groups.iter().zip(&group_secs) {
+            if s > 0.0 {
+                *by_project.entry(g.project.clone().unwrap_or_default()).or_default() += s;
+                *by_class.entry(g.class.as_str()).or_default() += s;
+            }
+        }
+        let mut classes: Vec<&str> = CLASS_ORDER.to_vec();
+        for g in &carved_groups.groups {
+            if !classes.contains(&g.class.as_str()) {
+                classes.push(&g.class);
+            }
+        }
+        let carved: Vec<(String, f64)> = classes.into_iter().filter_map(|c| by_class.get(c).map(|&s| (c.to_string(), s))).collect();
+        (credit, extra, total, by_project, carved)
+    };
 
     let (start_i, end_i) = (win.0 as i64, win.1 as i64);
     // Whole days only, and an integer average, as Hackatime computes them.
@@ -596,11 +652,36 @@ async fn stats(
         "human_readable_total": detailed(total),
         "human_readable_daily_average": detailed(average),
     });
-    if features.iter().any(|f| f == "languages") {
-        data["languages"] = json!(chunk(&languages(&st, u.id, &credit, win.0, win.1).await?, total, limit, true));
+    let want_unique = projects.as_deref().filter(|_| p.raw("features").is_some_and(|f| f.contains("projects")));
+    let today = Utc::now().with_timezone(&u.tz()).date_naive();
+    let (langs, unique_secs, streak, agent_secs) = tokio::try_join!(
+        async {
+            if want_langs && has_lang_beats {
+                Ok(Some(languages(&st, u.id, &credit, win.0, win.1).await?))
+            } else if want_langs {
+                Ok(Some(Vec::new()))
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if let Some(list) = want_unique {
+                Ok(Some(unique_seconds(&st, u.id, win, list, &hidden).await?))
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            let c = st.pool.get().await?;
+            Ok(streak::current(&c, u.id, today).await?)
+        },
+        agent_seconds(&st, u.id, win, projects.as_deref(), &hidden),
+    )?;
+    if let Some(langs) = langs {
+        data["languages"] = json!(chunk(&langs, total, limit, true));
     }
     if features.iter().any(|f| f == "projects") {
-        let mut by_project: BTreeMap<String, f64> = by(&spans.iter().collect::<Vec<_>>(), |s| s.project.clone().unwrap_or_default()).into_iter().collect();
+        let mut by_project = by_project_base;
         if let (Some(Ok(person)), Some((_, Status::Ok))) = (&ht, extra) {
             let names = match &named {
                 Some(list) => Ok(list.clone()),
@@ -619,17 +700,12 @@ async fn stats(
         }
         data["projects"] = json!(chunk(&by_project.into_iter().collect::<Vec<_>>(), total, limit, false));
     }
-    if let Some(list) = projects.as_deref().filter(|_| p.raw("features").is_some_and(|f| f.contains("projects"))) {
-        data["unique_total_seconds"] = json!(unique_seconds(&st, u.id, win, list, &hidden).await?);
+    if let Some(u_secs) = unique_secs {
+        data["unique_total_seconds"] = json!(u_secs);
     }
-    let today = Utc::now().with_timezone(&u.tz()).date_naive();
-    let streak = {
-        let c = st.pool.get().await?;
-        streak::current(&c, u.id, today).await?
-    };
     data["streak"] = json!(streak);
 
-    let carved = carve(&spans.iter().collect::<Vec<_>>());
+    let carved = by_class_list;
     let mut cats: BTreeMap<&str, f64> = CATEGORIES.iter().map(|c| (*c, 0.0)).collect();
     for (class, secs) in &carved {
         *cats.entry(category(class)).or_default() += secs;
@@ -637,7 +713,7 @@ async fn stats(
     let mut kairos = json!({
         "focus_seconds": carved.iter().map(|(c, s)| (c.clone(), s.round() as i64)).collect::<BTreeMap<_, _>>(),
         "categories": cats.into_iter().map(|(c, s)| (c, s.round() as i64)).collect::<BTreeMap<_, _>>(),
-        "agent_seconds": agent_seconds(&st, u.id, win, projects.as_deref(), &hidden).await?.round() as i64,
+        "agent_seconds": agent_secs.round() as i64,
     });
     if let Some((secs, status)) = extra {
         kairos["hackatime_seconds"] = json!(secs);
@@ -649,16 +725,26 @@ async fn stats(
 
 async fn heartbeat_projects(st: &St, user_id: i64, (start, end): (f64, f64)) -> Res<BTreeSet<String>> {
     let c = st.pool.get().await?;
-    let rows = c
-        .query(
-            "SELECT DISTINCT COALESCE(a.canonical, h.project) FROM heartbeats h
-             LEFT JOIN project_aliases a ON a.user_id = h.user_id AND a.alias = h.project
-             WHERE h.user_id = $1 AND h.project IS NOT NULL AND h.project <> ''
-             AND h.time >= $2 AND h.time <= $3 AND h.time >= 0 AND h.time <= $4",
-            &[&user_id, &start, &end, &MAX_TIME],
-        )
-        .await?;
-    Ok(rows.iter().map(|r| r.get(0)).collect())
+    let (aliases, rows) = tokio::try_join!(
+        async { aliases::map(&c, user_id).await },
+        async {
+            c.query(
+                "SELECT DISTINCT project FROM heartbeats
+                 WHERE user_id = $1 AND project IS NOT NULL AND project <> ''
+                 AND time >= $2 AND time <= $3 AND time >= 0 AND time <= $4",
+                &[&user_id, &start, &end, &MAX_TIME],
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        }
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let p: String = r.get(0);
+            aliases.get(&p).cloned().unwrap_or(p)
+        })
+        .collect())
 }
 
 async fn projects(
@@ -678,8 +764,19 @@ async fn projects(
     let hidden = hidden_for(&st, &t, &access).await?;
     let since = lenient(&p, &["since", "start", "start_date"], ((now() - 30.0 * DAY) / DAY).floor() * DAY);
     let until = lenient(&p, &["until", "until_date", "end", "end_date"], now());
-    let mut names = heartbeat_projects(&st, t.user.id, (since, until)).await?;
-    names.extend(credited(&st, t.user.id, (since, until), None, &hidden, |_| true).await?.into_iter().filter_map(|s| s.project));
+    let (mut names, carved) = tokio::try_join!(
+        heartbeat_projects(&st, t.user.id, (since, until)),
+        load_carved_groups(&st, t.user.id, since, until),
+    )?;
+    let keep = vec![true; carved.groups.len()];
+    let secs = carved.group_seconds(&keep);
+    for (g, &s) in carved.groups.iter().zip(&secs) {
+        if s > 0.0 {
+            if let Some(p) = &g.project {
+                names.insert(p.clone());
+            }
+        }
+    }
     names.retain(|n| !hidden.contains(n));
     let mut body = json!({});
     if let Some(ht) = hackatime_side(&st, &h, &caller, &t).await? {
@@ -702,42 +799,111 @@ async fn projects(
 async fn project_rows(st: &St, t: &Target, hidden: &HashSet<String>, win: (f64, f64), only: Option<&[String]>) -> Res<Vec<Value>> {
     let only = canonical_filter(st, t.user.id, only.map(<[String]>::to_vec)).await?;
     let only = only.as_deref();
-    let spans = credited(st, t.user.id, win, only, hidden, |_| true).await?;
-    let seconds: HashMap<String, f64> = by(&spans.iter().collect::<Vec<_>>(), |s| s.project.clone().unwrap_or_default()).into_iter().collect();
+    let (fast_totals, (aliases, beat_rows, repo_rows)) = tokio::try_join!(
+        load_carved_totals(st, t.user.id, win.0, win.1),
+        async {
+            let c = st.pool.get().await?;
+            let (aliases, beats, repos) = tokio::try_join!(
+                async { aliases::map(&c, t.user.id).await },
+                async {
+                    c.query(
+                        "SELECT project, count(*), min(time), max(time),
+                                array_agg(DISTINCT language ORDER BY language) FILTER (WHERE language IS NOT NULL AND language <> '')
+                         FROM heartbeats
+                         WHERE user_id = $1 AND project IS NOT NULL AND project <> ''
+                           AND time >= $2 AND time <= $3 AND time >= 0 AND time <= $4
+                         GROUP BY 1",
+                        &[&t.user.id, &win.0, &win.1, &MAX_TIME],
+                    )
+                    .await
+                    .map_err(anyhow::Error::from)
+                },
+                async {
+                    c.query("SELECT id, repo_url FROM projects WHERE user_id = $1", &[&t.user.id])
+                        .await
+                        .map_err(anyhow::Error::from)
+                },
+            )?;
+            Ok::<_, crate::util::AppError>((aliases, beats, repos))
+        }
+    )?;
+
+    let mut seconds: HashMap<String, f64> = HashMap::new();
     let mut seen: HashMap<String, (f64, f64)> = HashMap::new();
-    for s in &spans {
-        let e = seen.entry(s.project.clone().unwrap_or_default()).or_insert((s.start, s.end));
-        e.0 = e.0.min(s.start);
-        e.1 = e.1.max(s.end);
+    if let Some(totals) = fast_totals {
+        for g in totals {
+            if !counts(g.project.as_deref(), only, hidden) || g.seconds <= 0.0 {
+                continue;
+            }
+            let name = g.project.unwrap_or_default();
+            *seconds.entry(name.clone()).or_default() += g.seconds;
+            seen.entry(name)
+                .and_modify(|e| {
+                    e.0 = e.0.min(g.first);
+                    e.1 = e.1.max(g.last);
+                })
+                .or_insert((g.first, g.last));
+        }
+    } else {
+        let carved = load_carved_groups(st, t.user.id, win.0, win.1).await?;
+        let keep: Vec<bool> = carved.groups.iter().map(|g| counts(g.project.as_deref(), only, hidden)).collect();
+        let mut g_secs = vec![0.0f64; carved.groups.len()];
+        let mut g_first = vec![f64::INFINITY; carved.groups.len()];
+        let mut g_last = vec![f64::NEG_INFINITY; carved.groups.len()];
+        for &(s, e, g) in &carved.spans {
+            if keep[g] && e > s {
+                g_secs[g] += e - s;
+                if s < g_first[g] {
+                    g_first[g] = s;
+                }
+                if e > g_last[g] {
+                    g_last[g] = e;
+                }
+            }
+        }
+        for (idx, g) in carved.groups.iter().enumerate() {
+            if g_secs[idx] > 0.0 {
+                let name = g.project.clone().unwrap_or_default();
+                *seconds.entry(name.clone()).or_default() += g_secs[idx];
+                seen.entry(name)
+                    .and_modify(|e| {
+                        e.0 = e.0.min(g_first[idx]);
+                        e.1 = e.1.max(g_last[idx]);
+                    })
+                    .or_insert((g_first[idx], g_last[idx]));
+            }
+        }
     }
 
-    let c = st.pool.get().await?;
-    let only_names: Option<Vec<String>> = only.map(<[String]>::to_vec);
-    let beats = c
-        .query(
-            "SELECT COALESCE(a.canonical, h.project), count(*), min(h.time), max(h.time),
-                    array_agg(DISTINCT h.language ORDER BY h.language) FILTER (WHERE h.language IS NOT NULL AND h.language <> '')
-             FROM heartbeats h LEFT JOIN project_aliases a ON a.user_id = h.user_id AND a.alias = h.project
-             WHERE h.user_id = $1 AND h.project IS NOT NULL AND h.project <> ''
-               AND h.time >= $2 AND h.time <= $3 AND h.time >= 0 AND h.time <= $4
-               AND ($5::text[] IS NULL OR COALESCE(a.canonical, h.project) = ANY($5))
-             GROUP BY 1",
-            &[&t.user.id, &win.0, &win.1, &MAX_TIME, &only_names],
-        )
-        .await?;
-    let repos: HashMap<String, Option<String>> =
-        c.query("SELECT id, repo_url FROM projects WHERE user_id = $1", &[&t.user.id]).await?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let repos: HashMap<String, Option<String>> = repo_rows.iter().map(|r| (r.get(0), r.get(1))).collect();
 
     struct Beats {
         count: i64,
         first: f64,
         last: f64,
-        languages: Vec<String>,
+        languages: BTreeSet<String>,
     }
-    let beats: HashMap<String, Beats> = beats
-        .iter()
-        .map(|r| (r.get(0), Beats { count: r.get(1), first: r.get(2), last: r.get(3), languages: r.get::<_, Option<Vec<String>>>(4).unwrap_or_default() }))
-        .collect();
+    let mut beats: HashMap<String, Beats> = HashMap::new();
+    for r in &beat_rows {
+        let raw: String = r.get(0);
+        let canon = aliases.get(&raw).cloned().unwrap_or(raw);
+        if only.is_some_and(|l| !l.iter().any(|x| x == &canon)) {
+            continue;
+        }
+        let count: i64 = r.get(1);
+        let first: f64 = r.get(2);
+        let last: f64 = r.get(3);
+        let langs: Vec<String> = r.get::<_, Option<Vec<String>>>(4).unwrap_or_default();
+        beats
+            .entry(canon)
+            .and_modify(|b| {
+                b.count += count;
+                b.first = b.first.min(first);
+                b.last = b.last.max(last);
+                b.languages.extend(langs.iter().cloned());
+            })
+            .or_insert_with(|| Beats { count, first, last, languages: langs.into_iter().collect() });
+    }
 
     let names: BTreeSet<&String> = seconds.keys().chain(beats.keys()).filter(|n| !hidden.contains(*n)).collect();
     let mut rows: Vec<(i64, Value)> = names
@@ -748,10 +914,11 @@ async fn project_rows(st: &St, t: &Target, hidden: &HashSet<String>, win: (f64, 
             let first = [b.map(|b| b.first), s.map(|s| s.0)].into_iter().flatten().fold(f64::INFINITY, f64::min);
             let last = [b.map(|b| b.last), s.map(|s| s.1)].into_iter().flatten().fold(f64::NEG_INFINITY, f64::max);
             let total = seconds.get(name).map_or(0, |s| s.round() as i64);
+            let langs: Vec<&String> = b.map(|b| b.languages.iter().collect()).unwrap_or_default();
             let row = json!({
                 "name": name,
                 "total_seconds": total,
-                "languages": b.map(|b| b.languages.clone()).unwrap_or_default(),
+                "languages": langs,
                 "repo_url": repos.get(name).cloned().flatten(),
                 "total_heartbeats": b.map_or(0, |b| b.count),
                 "first_heartbeat": iso(first),
@@ -880,21 +1047,38 @@ async fn heartbeat_spans(
     let named = p.get("project").map(|s| vec![s.to_string()]).or_else(|| p.get("filter_by_project").map(csv));
     let projects = canonical_filter(&st, t.user.id, named.clone()).await?;
     let hidden = hidden_for(&st, &t, &access).await?;
-    let spans = credited(&st, t.user.id, (start, end), projects.as_deref(), &hidden, |_| true).await?;
-    let mut iv = intervals(&spans);
+    let carved = load_carved_groups(&st, t.user.id, start, end).await?;
+    let keep: Vec<bool> = carved.groups.iter().map(|g| counts(g.project.as_deref(), projects.as_deref(), &hidden)).collect();
+    let mut iv = carved.merged_intervals(&keep);
     let ht = hackatime_side(&st, &h, &caller, &t).await?;
     let extra = add_unseen(&st, t.user.id, &ht, (start, end), named.as_deref(), &mut iv).await?;
-    let list: Vec<Value> = iv
-        .into_iter()
-        .map(|(s, e)| (s, e, (e - s).round() as i64))
-        .filter(|(_, _, d)| *d > 0)
-        .map(|(s, e, d)| json!({ "start_time": s, "end_time": e, "duration": d }))
-        .collect();
-    let mut body = json!({ "spans": list });
-    if let Some(split) = split_json(extra) {
-        body["kairos"] = split;
+    let mut buf = Vec::with_capacity(iv.len().saturating_mul(64) + 64);
+    buf.extend_from_slice(b"{\"spans\":[");
+    let mut first = true;
+    for (s, e) in iv {
+        let d = (e - s).round() as i64;
+        if d <= 0 {
+            continue;
+        }
+        if !first {
+            buf.push(b',');
+        }
+        first = false;
+        buf.extend_from_slice(b"{\"start_time\":");
+        let _ = serde_json::to_writer(&mut buf, &s);
+        buf.extend_from_slice(b",\"end_time\":");
+        let _ = serde_json::to_writer(&mut buf, &e);
+        buf.extend_from_slice(b",\"duration\":");
+        let _ = serde_json::to_writer(&mut buf, &d);
+        buf.push(b'}');
     }
-    Ok(Json(body).into_response())
+    buf.push(b']');
+    if let Some(split) = split_json(extra) {
+        buf.extend_from_slice(b",\"kairos\":");
+        let _ = serde_json::to_writer(&mut buf, &split);
+    }
+    buf.push(b'}');
+    Ok(([(header::CONTENT_TYPE, "application/json")], buf).into_response())
 }
 
 /// Public to everyone, private profiles included, like Hackatime's.

@@ -7,6 +7,7 @@ mod classify;
 mod diag;
 mod exclusions;
 mod focus;
+mod frames;
 mod git;
 mod http;
 #[cfg(unix)]
@@ -159,12 +160,14 @@ fn run(replace: Option<u32>) -> Result<()> {
     let bound = Arc::new(AtomicBool::new(false));
     kairos_core::sources::watch_changes();
     labels::init(&dir);
+    frames::init(&dir);
     logs::spawn(tx.clone(), wtx.clone(), dir.join("sources.json"), excluded.clone(), sessions.clone(), shadow.clone(), status.clone());
     upload::spawn(dir.clone(), status.clone(), tx.clone());
     machine::spawn(tx.clone());
     exclusions::report(excluded.clone(), tx.clone());
     tokens::spawn(dir.clone(), excluded.clone());
     labels::spawn(dir.clone());
+    frames::spawn(dir.clone(), status.clone(), tx.clone());
     update::spawn(dir.clone(), status.clone());
     let relay = Arc::new(relay::spawn(dir.clone()));
     wakatime::keep(dir.clone(), bound.clone());

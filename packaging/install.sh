@@ -76,12 +76,22 @@ case "$version" in
 esac
 
 echo "Downloading Kairos $version for $target..."
+entry_cli="$(manifest "$tmp/manifest.json" "$target" "kairos")"
+[ -n "$entry_cli" ] || fail "Kairos $version has no kairos for $target."
+entry_daemon="$(manifest "$tmp/manifest.json" "$target" "kairosd")"
+[ -n "$entry_daemon" ] || fail "Kairos $version has no kairosd for $target."
+
+fetch "$server/download/$version/$target/kairos" "$tmp/kairos" &
+pid_cli=$!
+fetch "$server/download/$version/$target/kairosd" "$tmp/kairosd" &
+pid_daemon=$!
+wait "$pid_cli" || fail "kairos could not be downloaded. Try again in a few minutes."
+wait "$pid_daemon" || fail "kairosd could not be downloaded. Try again in a few minutes."
+
 for name in kairos kairosd; do
-    entry="$(manifest "$tmp/manifest.json" "$target" "$name")"
-    [ -n "$entry" ] || fail "Kairos $version has no $name for $target."
+    if [ "$name" = kairos ]; then entry="$entry_cli"; else entry="$entry_daemon"; fi
     want="${entry% *}"
     size="${entry#* }"
-    fetch "$server/download/$version/$target/$name" "$tmp/$name" || fail "$name could not be downloaded. Try again in a few minutes."
     [ "$(wc -c <"$tmp/$name" | tr -d ' ')" = "$size" ] || fail "the downloaded $name is incomplete, so nothing was installed. Try again."
     [ "$(sha256 "$tmp/$name")" = "$want" ] || fail "the downloaded $name does not match its checksum, so nothing was installed."
     chmod +x "$tmp/$name"

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -215,6 +214,7 @@ mod tests {
     mod trip {
         use super::*;
         use std::collections::HashMap;
+        use std::fs;
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
         use std::path::PathBuf;

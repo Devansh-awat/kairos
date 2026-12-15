@@ -14,9 +14,15 @@ try {
 
     New-Item -ItemType Directory -Path $tmp | Out-Null
     Write-Host 'Looking up the latest Kairos...'
+    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $manifestFile = Join-Path $tmp 'manifest.json'
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$server/download/latest/manifest.json" -OutFile $manifestFile
+        if ($curl) {
+            & $curl.Source -fsL --compressed -o $manifestFile "$server/download/latest/manifest.json"
+            if ($LASTEXITCODE -ne 0) { throw 'curl failed' }
+        } else {
+            Invoke-WebRequest -UseBasicParsing -Uri "$server/download/latest/manifest.json" -OutFile $manifestFile
+        }
     } catch {
         throw "Kairos could not reach $server. Check your internet connection and try again."
     }
@@ -28,15 +34,26 @@ try {
 
     Write-Host "Downloading Kairos $version for $target..."
     # curl.exe (part of Windows since 2018) takes the compressed download, less than half the size.
-    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    foreach ($name in 'kairos.exe', 'kairosd.exe') {
+    $names = @('kairos.exe', 'kairosd.exe')
+    foreach ($name in $names) {
+        if (-not $files.$name) { throw "Kairos $version has no $name for $target." }
+    }
+    # curl 7.66 and later fetches both files at once. A file it didn't bring whole is fetched again below.
+    $parallel = $false
+    if ($curl) {
+        try { $parallel = [version](((& $curl.Source --version)[0] -split ' ')[1]) -ge [version]'7.66.0' } catch {}
+    }
+    if ($parallel) {
+        $pairs = foreach ($name in $names) { '-o'; (Join-Path $tmp $name); "$server/download/$version/$target/$name" }
+        & $curl.Source -fsL --compressed --parallel @pairs
+    }
+    foreach ($name in $names) {
         $info = $files.$name
-        if (-not $info) { throw "Kairos $version has no $name for $target." }
         $file = Join-Path $tmp $name
         $url = "$server/download/$version/$target/$name"
         try {
-            $got = $false
-            if ($curl) {
+            $got = (Test-Path $file) -and (Get-Item $file).Length -eq [int64]$info.size
+            if (-not $got -and $curl) {
                 & $curl.Source -fsL --compressed -o $file $url
                 $got = $LASTEXITCODE -eq 0
             }

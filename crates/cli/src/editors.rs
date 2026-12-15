@@ -27,16 +27,18 @@ struct Code {
     cli: &'static str,
     mac_app: &'static str,
     win_folder: &'static str,
+    // Where its extensions.json lives under the home folder, when that's known for sure.
+    ext_dir: Option<&'static str>,
 }
 
 const CODE: [Code; 7] = [
-    Code { name: "VS Code", cli: "code", mac_app: "Visual Studio Code", win_folder: "Microsoft VS Code" },
-    Code { name: "Cursor", cli: "cursor", mac_app: "Cursor", win_folder: "cursor" },
-    Code { name: "Windsurf", cli: "windsurf", mac_app: "Windsurf", win_folder: "Windsurf" },
-    Code { name: "Antigravity", cli: "antigravity", mac_app: "Antigravity", win_folder: "Antigravity" },
-    Code { name: "Antigravity IDE", cli: "antigravity-ide", mac_app: "Antigravity IDE", win_folder: "Antigravity IDE" },
-    Code { name: "VSCodium", cli: "codium", mac_app: "VSCodium", win_folder: "VSCodium" },
-    Code { name: "Trae", cli: "trae", mac_app: "Trae", win_folder: "Trae" },
+    Code { name: "VS Code", cli: "code", mac_app: "Visual Studio Code", win_folder: "Microsoft VS Code", ext_dir: Some(".vscode") },
+    Code { name: "Cursor", cli: "cursor", mac_app: "Cursor", win_folder: "cursor", ext_dir: Some(".cursor") },
+    Code { name: "Windsurf", cli: "windsurf", mac_app: "Windsurf", win_folder: "Windsurf", ext_dir: Some(".windsurf") },
+    Code { name: "Antigravity", cli: "antigravity", mac_app: "Antigravity", win_folder: "Antigravity", ext_dir: Some(".antigravity") },
+    Code { name: "Antigravity IDE", cli: "antigravity-ide", mac_app: "Antigravity IDE", win_folder: "Antigravity IDE", ext_dir: None },
+    Code { name: "VSCodium", cli: "codium", mac_app: "VSCodium", win_folder: "VSCodium", ext_dir: Some(".vscode-oss") },
+    Code { name: "Trae", cli: "trae", mac_app: "Trae", win_folder: "Trae", ext_dir: Some(".trae") },
 ];
 
 struct JetBrains {
@@ -79,17 +81,32 @@ struct Missing {
 pub fn add_missing() {
     let Some(home) = dirs::home_dir() else { return };
     let missing = missing(&home);
-    let data = paths::data_dir();
-    for m in missing {
-        let added = match m.jetbrains {
-            None => add_extension(m.name, &m.cli),
-            Some(ide) => add_jetbrains(ide, &m.cli, &home),
-        };
-        match added.and_then(|a| record(&data, a)) {
-            Ok(()) => println!("Added Hackatime's plugin to {}. It starts the next time you open it.", m.name),
-            Err(e) => println!("Could not add Hackatime's plugin to {}: {e:#}", m.name),
-        }
+    if missing.is_empty() {
+        return;
     }
+    let data = paths::data_dir();
+    let rec_lock = std::sync::Mutex::new(());
+    thread::scope(|s| {
+        for m in missing {
+            let home = &home;
+            let data = &data;
+            let rec_lock = &rec_lock;
+            s.spawn(move || {
+                let added = match m.jetbrains {
+                    None => add_extension(m.name, &m.cli),
+                    Some(ide) => add_jetbrains(ide, &m.cli, home),
+                };
+                let res = added.and_then(|a| {
+                    let _g = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    record(data, a)
+                });
+                match res {
+                    Ok(()) => println!("Added Hackatime's plugin to {}. It starts the next time you open it.", m.name),
+                    Err(e) => println!("Could not add Hackatime's plugin to {}: {e:#}", m.name),
+                }
+            });
+        }
+    });
 }
 
 /// Asks before taking out the plugins Kairos added, and never touches others. Enter (or no terminal) keeps them when the
@@ -169,11 +186,26 @@ fn take_out(added: &Added) -> bool {
 
 fn missing(home: &Path) -> Vec<Missing> {
     let mut out = Vec::new();
-    for c in &CODE {
-        let Some(cli) = find(c.cli, &code_fallbacks(c, home)) else { continue };
-        if code_has_heartbeats(&cli) == Some(false) {
-            out.push(Missing { name: c.name, cli, jetbrains: None });
-        }
+    let found_code: Vec<(&Code, PathBuf)> = CODE
+        .iter()
+        .filter_map(|c| find(c.cli, &code_fallbacks(c, home)).map(|cli| (c, cli)))
+        .collect();
+    if !found_code.is_empty() {
+        let checked: Vec<Option<Missing>> = thread::scope(|s| {
+            let handles: Vec<_> = found_code
+                .into_iter()
+                .map(|(c, cli)| {
+                    s.spawn(move || {
+                        if c.ext_dir.is_some_and(|d| ext_json_has_heartbeats(&home.join(d).join("extensions/extensions.json"))) {
+                            return None;
+                        }
+                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        out.extend(checked.into_iter().flatten());
     }
     for ide in &JETBRAINS {
         let Some(cli) = jetbrains_cli(ide, home) else { continue };
@@ -217,6 +249,19 @@ fn add_jetbrains(ide: &JetBrains, cli: &Path, home: &Path) -> Result<Added> {
 
 fn sends_heartbeats(id: &str) -> bool {
     EXTENSIONS_WITH_HEARTBEATS.iter().any(|w| id.trim().eq_ignore_ascii_case(w))
+}
+
+/// Fast path: reads the editor's `extensions.json` on disk (0.1 ms) instead of booting Electron via `--list-extensions`
+/// (1-3 s). Only trusts a positive hit; falls back to the CLI when absent or unreadable.
+fn ext_json_has_heartbeats(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    entries.iter().any(|e| {
+        e.get("identifier")
+            .and_then(|i| i.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(sends_heartbeats)
+    })
 }
 
 /// None when the program doesn't print a list of extensions. Then it isn't an editor's command line, and nothing
@@ -349,10 +394,14 @@ fn code(cli: &Path, args: &[&str], wait: Duration) -> Option<String> {
         let _ = tx.send(bytes);
     });
     let deadline = Instant::now() + wait;
+    let mut pause_ms = 10u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(pause_ms));
+                pause_ms = (pause_ms * 2).min(50);
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

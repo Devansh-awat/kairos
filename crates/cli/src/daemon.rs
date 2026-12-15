@@ -55,8 +55,12 @@ struct Live {
     update: Option<String>,
 }
 
+fn live_with(http: &Client) -> Option<Live> {
+    http.get(url("/v1/status")).send().ok()?.error_for_status().ok()?.json().ok()
+}
+
 fn live() -> Option<Live> {
-    client().ok()?.get(url("/v1/status")).send().ok()?.error_for_status().ok()?.json().ok()
+    live_with(&client().ok()?)
 }
 
 /// A backend name kairosd reports, as opposed to "none".
@@ -67,13 +71,16 @@ pub fn found(name: &str) -> bool {
 /// The focus and presence backends kairosd reports, once it answers. Waits up to `wait` for it to have found both, and
 /// returns what it last said (None when it never answered).
 pub fn watching(wait: Duration) -> Option<(String, String)> {
+    let http = client().ok()?;
     let deadline = Instant::now() + wait;
+    let mut pause_ms = 50u64;
     loop {
-        let seen = live().map(|s| (s.focus, s.idle));
+        let seen = live_with(&http).map(|s| (s.focus, s.idle));
         if seen.as_ref().is_some_and(|(f, i)| found(f) && found(i)) || Instant::now() >= deadline {
             return seen;
         }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(pause_ms));
+        pause_ms = (pause_ms * 2).min(250);
     }
 }
 

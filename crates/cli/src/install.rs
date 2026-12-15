@@ -132,8 +132,10 @@ fn stop_running() {
     if let Some(pid) = daemon_pid() {
         terminate(pid);
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pause = Duration::from_millis(20);
         while daemon_running() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(100));
         }
     }
 }
@@ -890,8 +892,10 @@ pub fn start_now(args: &[String]) -> Result<()> {
     }
     os::start_daemon(&daemon)?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pause = Duration::from_millis(20);
     while !daemon_running() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(100));
     }
     if !daemon_running() {
         bail!("Kairos didn't start. Run kairos doctor to see why.");
@@ -1051,17 +1055,21 @@ pub fn install(args: &[String]) -> Result<()> {
         pasted || oauth.is_some()
     };
 
-    // Editor plugins go in while the person signs in: adding them can take minutes with nothing on screen, and the
-    // sign-in page shouldn't wait for that.
+    // Editor plugins and wakatime-cli download go in while the person signs in: adding them can take minutes with
+    // nothing on screen, and the sign-in page shouldn't wait for that.
     let plugins = add_plugins.then(|| thread::spawn(crate::editors::add_missing));
+    let waka_data = data.clone();
+    let waka_cli = thread::spawn(move || {
+        // No editor plugin may ever bring wakatime-cli, and kairosd tries again by itself if this fails.
+        let _ = kairos_core::wakatime_cli::install(&waka_data);
+    });
     let kairos = dir.join(exe("kairos"));
     let site = server.clone().unwrap_or_else(kairos_core::pairing::default_server);
     let connected = connect_account(&data, config.as_deref(), oauth.as_ref(), server, sign_in, browser, &kairos);
     if let Some(p) = plugins {
         let _ = p.join();
     }
-    // No editor plugin may ever bring wakatime-cli, and kairosd tries again by itself if this fails.
-    let _ = kairos_core::wakatime_cli::install(&data);
+    let _ = waka_cli.join();
     let seen = crate::daemon::watching(Duration::from_secs(10));
     match tracking_note(seen.as_ref().map(|(f, i)| (f.as_str(), i.as_str())), &here(), &site) {
         Closing::AllSet if connected => println!("All set, Kairos is tracking in the background."),

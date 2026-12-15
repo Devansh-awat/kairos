@@ -11,6 +11,7 @@ pub mod credit;
 pub mod db;
 pub mod downloads;
 pub mod flags;
+pub mod frames;
 pub mod github;
 pub mod hackatime;
 pub mod hackatime_sync;
@@ -145,6 +146,7 @@ pub fn router(st: St) -> Router {
         .route("/settings/delete", post(web::settings::delete))
         .route("/settings/tokens", post(web::settings::tokens))
         .route("/settings/labels", post(web::settings::labels))
+        .route("/settings/frames", post(web::settings::frames))
         .route("/admin", get(web::admin::page))
         .route("/admin/role", post(web::admin::role))
         .route("/admin/flags", get(web::admin::flags_page).post(web::admin::set_flag))
@@ -176,6 +178,7 @@ pub fn router(st: St) -> Router {
         .route("/api/v1/events", post(api::events::upload).layer(DefaultBodyLimit::max(8 * KB * KB)))
         .route("/api/v1/tokens", get(tokens::state).post(tokens::upload).layer(DefaultBodyLimit::max(KB * KB)))
         .route("/api/v1/labels", get(labels::state).post(labels::upload).layer(DefaultBodyLimit::max(KB * KB)))
+        .route("/api/v1/frames", get(frames::state))
         .route("/api/v1/users/{username}/spans", get(api::stats::spans))
         .route("/api/hackatime/v1/users/current/heartbeats", post(wakatime::one))
         .route("/api/hackatime/v1/users/current/heartbeats.bulk", post(wakatime::bulk))

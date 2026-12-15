@@ -37,9 +37,13 @@ impl Audience {
     }
 
     pub fn allows(self, user: &User) -> bool {
+        self.allows_role(&user.role)
+    }
+
+    pub fn allows_role(self, role: &str) -> bool {
         match self {
             Audience::Off => false,
-            Audience::Admins => user.is_admin(),
+            Audience::Admins => matches!(role, "admin" | "superadmin"),
             Audience::Everyone => true,
         }
     }
@@ -48,26 +52,29 @@ impl Audience {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flag {
     HackatimeSync,
+    Frames,
 }
 
 impl Flag {
-    pub const ALL: [Flag; 1] = [Flag::HackatimeSync];
+    pub const ALL: [Flag; 2] = [Flag::HackatimeSync, Flag::Frames];
 
     pub fn name(self) -> &'static str {
         match self {
             Flag::HackatimeSync => "hackatime_sync",
+            Flag::Frames => "frames",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Flag::HackatimeSync => "Hackatime sync",
+            Flag::Frames => "Frames",
         }
     }
 
     pub fn default_audience(self) -> Audience {
         match self {
-            Flag::HackatimeSync => Audience::Admins,
+            Flag::HackatimeSync | Flag::Frames => Audience::Admins,
         }
     }
 

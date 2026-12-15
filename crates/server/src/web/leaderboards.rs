@@ -57,7 +57,11 @@ impl Cache {
                 return Ok(boards.clone());
             }
         }
+        let started = std::time::Instant::now();
         let boards = Arc::new(compute(st).await?);
+        if let Some(ms) = crate::util::slow_since(started) {
+            tracing::warn!(ms = %format!("{ms:.1}"), "slow leaderboard refresh");
+        }
         *slot = Some((Instant::now(), boards.clone()));
         Ok(boards)
     }

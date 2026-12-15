@@ -112,6 +112,7 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     if up.events.len() > MAX_BATCH {
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "at most 5000 events per request"));
     }
+    let mut phases = crate::util::Phases::new();
     let lines: Vec<String> = up.events.iter().map(Value::to_string).collect();
     if let Some(i) = lines.iter().position(|l| l.len() > MAX_EVENT_BYTES) {
         return Ok(bad("too_big", i));
@@ -123,6 +124,7 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_hash", "index": b.line - 1, "reason": b.reason })))
             .into_response());
     }
+    phases.mark("verify");
     let limit = now() + FUTURE_SECS;
     let mut rows = Vec::with_capacity(up.events.len());
     for (i, v) in up.events.iter().enumerate() {
@@ -135,10 +137,12 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     let version = device::client_version(&h);
     let mut c = st.pool.get().await?;
     let tx = c.transaction().await?;
+    phases.mark("parse");
     let r = tx
         .query_opt("SELECT head, event_count, last_event_ts FROM devices WHERE id = $1 AND revoked_at IS NULL FOR NO KEY UPDATE", &[&dev.id])
         .await?
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "unknown or revoked device token"))?;
+    phases.mark("lock_device");
     let (head, count, last_ts): (Option<String>, i64, Option<f64>) = (r.get(0), r.get(1), r.get(2));
     if up.events.is_empty() {
         return Ok(Json(json!({ "accepted": 0, "last_hash": head })).into_response());
@@ -164,6 +168,7 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     )
     .await?;
 
+    phases.mark("insert_events");
     let new_head = up.events.last().and_then(|v| v.get("hash")).and_then(Value::as_str).map(str::to_string);
     let backends = up.events.iter().rev().find(|v| v.get("kind").and_then(Value::as_str) == Some("backends")).map(|v| {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(|x| x.chars().take(32).collect::<String>());
@@ -245,8 +250,10 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         .await?;
     }
     store_heartbeats(&tx, dev.user_id, &up.events, &rows, limit).await?;
+    phases.mark("side_tables");
 
     credit::recompute_device(&tx, dev.id, dev.user_id, lo, hi).await?;
+    phases.mark("credit");
     let moves: Vec<(String, String, f64)> = up
         .events
         .iter()
@@ -270,6 +277,10 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         }
     }
     tx.commit().await?;
+    phases.mark("commit");
+    if let Some(ms) = phases.slow() {
+        tracing::warn!(device_id = dev.id, user_id = dev.user_id, events = n, ms = %format!("{ms:.1}"), steps = %phases, "slow upload");
+    }
     live::publish(&st, dev.user_id);
     let receipt = receipts::issue(st.receipt_key.as_ref(), dev.id, now() as i64);
     Ok(([(receipts::HEADER, receipt)], Json(json!({ "accepted": n, "last_hash": new_head }))).into_response())

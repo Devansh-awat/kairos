@@ -51,6 +51,8 @@ pub async fn log(req: Request, next: Next) -> Response {
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     if status >= 500 {
         tracing::warn!(method = %method, route = %route, status, ms = %format!("{ms:.1}"), "request");
+    } else if crate::util::slow_ms().is_some_and(|line| ms >= line) {
+        tracing::warn!(method = %method, route = %route, status, ms = %format!("{ms:.1}"), "slow request");
     } else {
         tracing::info!(method = %method, route = %route, status, ms = %format!("{ms:.1}"), "request");
     }

@@ -654,6 +654,7 @@ async fn sync_user(st: &St, user_id: i64, username: &str, tz: Tz, token: &str, c
 /// One pass over everyone signed in to Hackatime, sending what has settled by `now`. Returns the beats sent.
 pub async fn run(st: &St, now: f64) -> Result<usize> {
     let Some(key) = st.hackatime_key.as_ref() else { return Ok(0) };
+    let started = std::time::Instant::now();
     let audience = flags::audience(&st.pool, Flag::HackatimeSync).await?;
     if audience == Audience::Off {
         return Ok(0);
@@ -684,6 +685,9 @@ pub async fn run(st: &St, now: f64) -> Result<usize> {
             Ok(Step::Busy) => break,
             Err(e) => tracing::warn!(user_id, error = format!("{e:#}"), "hackatime sync failed"),
         }
+    }
+    if let Some(ms) = crate::util::slow_since(started) {
+        tracing::warn!(beats = sent, ms = %format!("{ms:.1}"), "slow hackatime sync pass");
     }
     Ok(sent)
 }

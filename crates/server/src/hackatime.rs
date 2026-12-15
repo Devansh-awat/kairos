@@ -222,7 +222,9 @@ fn copied(name: &str) -> bool {
 /// their devices, pauses, and agent time (agent runs and their "ai coding" heartbeats). Hackatime time in any of these
 /// is already Kairos's to judge.
 pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> Res<Vec<Interval>> {
+    let mut phases = crate::util::Phases::new();
     let mut seen: Vec<Interval> = load_carved(st, user_id, start, end).await?.into_iter().map(|s| (s.start, s.end)).collect();
+    phases.mark("spans");
     let c = st.pool.get().await?;
     let beats = c
         .query("SELECT time FROM heartbeats WHERE user_id = $1 AND time >= $2 AND time <= $3", &[&user_id, &(start - HEARTBEAT_REACH), &end])
@@ -234,6 +236,7 @@ pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> 
             &[&user_id, &((start - HEARTBEAT_REACH).floor() as i64), &((end + HEARTBEAT_REACH).ceil() as i64)],
         )
         .await?;
+    phases.mark("heartbeats");
     // Hackatime runs a span on up to two minutes past each beat Kairos sent there.
     seen.extend(sent.iter().map(|r| r.get::<_, f64>(0)).map(|t| (t - HEARTBEAT_REACH, t + HEARTBEAT_REACH)));
     let agents = c
@@ -243,8 +246,10 @@ pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> 
         )
         .await?;
     seen.extend(agents.iter().map(|r| (r.get::<_, f64>(0), r.get::<_, f64>(1))));
+    phases.mark("sent_beats_agent_spans");
     let devices: Vec<i64> = c.query("SELECT id FROM devices WHERE user_id = $1", &[&user_id]).await?.iter().map(|r| r.get(0)).collect();
     // No upper bound on ts: wakatime-cli's offline queue and a fresh install's backfill reach the relay long after `at`.
+    // The CASE is the one events_ai_heartbeat_at indexes, so a window reads only its own heartbeats.
     let ai = c
         .query(
             "SELECT at FROM (SELECT CASE WHEN jsonb_typeof(body->'at') = 'number' THEN (body->>'at')::float8 END AS at FROM events
@@ -253,6 +258,7 @@ pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> 
         )
         .await?;
     seen.extend(ai.iter().map(|r| r.get::<_, f64>(0)).map(|t| (t, t + HEARTBEAT_REACH)));
+    phases.mark("ai_heartbeats");
     let rows = c
         .query(
             "SELECT device_id, ts, kind, (body->>'until')::float8 FROM events
@@ -277,7 +283,12 @@ pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> 
             _ => {}
         }
     }
-    Ok(union(seen.into_iter().filter(|(s, e)| e > s).collect()))
+    phases.mark("present_pauses");
+    let out = union(seen.into_iter().filter(|(s, e)| e > s).collect());
+    if let Some(ms) = phases.slow() {
+        tracing::warn!(user_id, window_secs = (end - start).round(), ai_heartbeats = ai.len(), presents = rows.len(), ms = %format!("{ms:.1}"), steps = %phases, "slow hackatime merge read");
+    }
+    Ok(out)
 }
 
 /// Sorted, disjoint `list` less sorted, disjoint `holes`.

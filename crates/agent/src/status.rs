@@ -18,6 +18,10 @@ pub struct Status {
     pub version: &'static str,
     pub focus: &'static str,
     pub idle: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_error: Option<String>,
     pub today_secs: f64,
     pub paused_until: Option<f64>,
     pub username: Option<String>,

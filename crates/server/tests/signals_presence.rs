@@ -218,3 +218,23 @@ async fn presence_runs_match_the_old_sql_on_random_streams() {
     app.finish().await;
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+#[tokio::test]
+async fn backend_errors_are_read_back_and_cut_to_length() {
+    let app = TestApp::new().await;
+    let (uid, devs) = devices(&app, 2).await;
+    let before = serde_json::json!({ "kind": "backends", "focus": "none", "idle": "mutter", "focus_error": "gnome-shell: the extension is off" });
+    let inside = serde_json::json!({ "kind": "backends", "focus": "none", "idle": "none", "idle_error": "x".repeat(400) });
+    let c = app.st.pool.get().await.unwrap();
+    c.execute(
+        "INSERT INTO events (device_id, seq, ts, kind, body) VALUES ($1, 1, $2, 'backends', $3), ($4, 1, $5, 'backends', $6)",
+        &[&devs[0], &(START - 600.0), &before, &devs[1], &(START + 60.0), &inside],
+    )
+    .await
+    .unwrap();
+    drop(c);
+    let mut got = signals::load(&app.st, uid, &devs, (START, END)).await.unwrap().backends;
+    got.sort_by_key(|b| b.device_id);
+    assert_eq!((got[0].focus_error.as_deref(), got[0].idle_error.as_deref()), (Some("gnome-shell: the extension is off"), None));
+    assert_eq!((got[1].focus_error.as_deref(), got[1].idle_error.as_deref().map(str::len)), (None, Some(300)));
+}

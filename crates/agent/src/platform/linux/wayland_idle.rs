@@ -12,7 +12,7 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{self, ExtIdleNotificationV1};
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
-use super::backend::{running, Running};
+use super::backend::{absent, running, Running};
 use super::session::SessionEnv;
 use crate::{now, Msg};
 
@@ -80,7 +80,7 @@ fn announce_typing(typing: &Arc<AtomicBool>, tx: Sender<Msg>) {
 }
 
 pub fn start(env: &SessionEnv, tx: Sender<Msg>, threshold: Duration) -> Result<Running> {
-    let socket = env.wayland_socket().ok_or_else(|| anyhow!("no Wayland display"))?;
+    let socket = env.wayland_socket().ok_or_else(|| absent("no Wayland display"))?;
     let conn = Connection::from_socket(UnixStream::connect(socket)?).map_err(|e| anyhow!("no wayland connection: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let qh = queue.handle();

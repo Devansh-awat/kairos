@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde::Deserialize;
 
-use super::backend::{running, Reporter, Running};
+use super::backend::{absent, running, Reporter, Running};
 use super::session::SessionEnv;
 use super::x11::{self, X11};
 use crate::platform::Foreground;
@@ -177,19 +177,19 @@ fn start(path: PathBuf, flavor: Flavor, name: &'static str, fg: Sender<Option<Fo
 }
 
 pub fn start_sway(env: &SessionEnv, fg: Sender<Option<Foreground>>) -> Result<Running> {
-    let path = env.sway_socket().ok_or_else(|| anyhow!("no Sway socket"))?;
+    let path = env.sway_socket().ok_or_else(|| absent("no Sway socket"))?;
     start(path, Flavor::Sway, SWAY, fg)
 }
 
 pub fn start_i3(env: &SessionEnv, fg: Sender<Option<Foreground>>) -> Result<Running> {
     if env.is_wayland() {
-        bail!("Wayland session");
+        return Err(absent("Wayland session"));
     }
     let x = x11::connect(env)?;
     let path = env
         .i3_socket()
         .or_else(|| x.i3_socket_path().map(PathBuf::from))
-        .ok_or_else(|| anyhow!("no i3 socket"))?;
+        .ok_or_else(|| absent("no i3 socket"))?;
     start(path, Flavor::I3(x), I3, fg)
 }
 

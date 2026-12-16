@@ -417,7 +417,7 @@ pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
 pub fn spawn(sinks: Sinks) -> Backends {
     thread::spawn(move || focus(sinks.foreground));
     let idle = if spawn_idle(sinks.events) { "GetLastInputInfo" } else { "none" };
-    Backends { focus: "GetForegroundWindow", idle }
+    Backends { focus: "GetForegroundWindow", idle, ..Backends::NONE }
 }
 
 type FocusKey = (usize, u32, bool, Option<(String, String)>, Option<String>, Vec<u32>);

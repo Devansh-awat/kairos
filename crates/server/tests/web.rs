@@ -11,7 +11,7 @@ async fn busy_user(app: &TestApp, b: &mut Browser<'_>, name: &str, email: &str) 
     let token = b.pair("ada-laptop").await;
     let t = now();
     let mut chain = Chain::default();
-    chain.push(t - 4000.0, None, Kind::Backends { focus: "x11".into(), idle: "xprintidle".into() });
+    chain.push(t - 4000.0, None, Kind::Backends { focus: "x11".into(), idle: "xprintidle".into(), focus_error: None, idle_error: None });
     chain.prompt(t - 3900.0, Some("ada/site"), "claude-code");
     chain.prompt(t - 3800.0, Some("ada/site"), "claude-code");
     chain.prompt(t - 3700.0, Some("ada/secret"), "codex");

@@ -7,6 +7,7 @@ use zbus::blocking::{Connection, MessageIterator};
 use zbus::match_rule::MatchRule;
 use zbus::message::Type;
 
+use super::backend::absent;
 use super::session::SessionEnv;
 
 pub fn builder(env: &SessionEnv) -> Result<Builder<'static>> {
@@ -60,7 +61,7 @@ impl Watch {
         }
         let messages = MessageIterator::from(conn);
         if !bus.name_has_owner(name.try_into()?)? {
-            return Err(anyhow!("{name} is not on the bus"));
+            return Err(absent(format!("{name} is not on the bus")));
         }
         Ok(Watch { messages, name })
     }

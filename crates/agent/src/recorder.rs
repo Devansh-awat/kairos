@@ -170,7 +170,7 @@ fn describe(e: &Event) -> String {
     match &e.kind {
         Kind::Focus { class, .. } => s.push_str(&format!(" class={}", class.as_str())),
         Kind::FileSave { count, .. } => s.push_str(&format!(" count={count}")),
-        Kind::Backends { focus, idle } => s.push_str(&format!(" focus={focus} idle={idle}")),
+        Kind::Backends { focus, idle, .. } => s.push_str(&format!(" focus={focus} idle={idle}")),
         Kind::Commit { files, added, removed, .. } | Kind::Diff { files, added, removed, .. } => {
             s.push_str(&format!(" files={files} added={added} removed={removed}"))
         }
@@ -293,8 +293,11 @@ impl Recorder {
         status::set(&self.status, |s| {
             s.focus = b.focus;
             s.idle = b.idle;
+            s.focus_error = b.focus_error.clone();
+            s.idle_error = b.idle_error.clone();
         });
-        self.fact(Event::new(now(), None, Kind::Backends { focus: b.focus.into(), idle: b.idle.into() }));
+        let (focus_error, idle_error) = (b.focus_error.clone(), b.idle_error.clone());
+        self.fact(Event::new(now(), None, Kind::Backends { focus: b.focus.into(), idle: b.idle.into(), focus_error, idle_error }));
     }
 
     fn start_presence(&mut self) {
@@ -719,7 +722,8 @@ mod tests {
     #[test]
     fn facts_about_the_computer_from_outside_a_session_go_out_with_the_next_event_at_its_time() {
         let (mut rec, dir) = recorder("facts");
-        let backends = |ts: f64, idle: &str| Event::new(ts, None, Kind::Backends { focus: "x11".into(), idle: idle.into() });
+        let backends =
+            |ts: f64, idle: &str| Event::new(ts, None, Kind::Backends { focus: "x11".into(), idle: idle.into(), focus_error: None, idle_error: None });
         rec.handle(Msg::Event(backends(950.0, "a")));
         rec.handle(Msg::Event(focus(1000.0, Class::Other)));
         rec.handle(Msg::Event(Event::new(2000.0, None, Kind::Start { version: "v".into(), os: "linux".into() })));

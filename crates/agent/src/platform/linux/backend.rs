@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -23,6 +24,22 @@ impl Drop for Lifeline {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
     }
+}
+
+/// A backend's error when its desktop isn't the one running, which says nothing about why focus failed.
+#[derive(Debug)]
+pub struct Absent(pub String);
+
+impl fmt::Display for Absent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Absent {}
+
+pub fn absent(why: impl Into<String>) -> anyhow::Error {
+    Absent(why.into()).into()
 }
 
 pub fn running(name: &'static str) -> (Running, Lifeline) {

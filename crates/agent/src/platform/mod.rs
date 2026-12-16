@@ -71,15 +71,18 @@ pub struct Sinks {
     pub events: Sender<Msg>,
 }
 
-/// Names of the backends that are running, recorded in the `backends` event. `none` means that signal is unavailable.
+/// Names of the backends that are running, recorded in the `backends` event. `none` means that signal is unavailable,
+/// and the error says why where there was more than one backend to try.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backends {
     pub focus: &'static str,
     pub idle: &'static str,
+    pub focus_error: Option<String>,
+    pub idle_error: Option<String>,
 }
 
 impl Backends {
-    pub const NONE: Backends = Backends { focus: "none", idle: "none" };
+    pub const NONE: Backends = Backends { focus: "none", idle: "none", focus_error: None, idle_error: None };
 }
 
 #[cfg(test)]

@@ -3,10 +3,10 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::Deserialize;
 
-use super::backend::{running, Reporter, Running};
+use super::backend::{absent, running, Reporter, Running};
 use super::session::SessionEnv;
 use crate::platform::Foreground;
 
@@ -40,7 +40,7 @@ fn changes_focus(line: &[u8]) -> bool {
 }
 
 pub fn start(env: &SessionEnv, fg: Sender<Option<Foreground>>) -> Result<Running> {
-    let dir = env.hyprland_dir().ok_or_else(|| anyhow!("no Hyprland socket"))?;
+    let dir = env.hyprland_dir().ok_or_else(|| absent("no Hyprland socket"))?;
     let events = UnixStream::connect(dir.join(".socket2.sock"))?;
     let (handle, life) = running(NAME);
     thread::spawn(move || {

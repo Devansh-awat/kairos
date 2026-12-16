@@ -70,6 +70,9 @@ pub struct Backends {
     pub ts: f64,
     pub focus: String,
     pub idle: String,
+    /// Why the device's focus or idle backend didn't start, in its own words.
+    pub focus_error: Option<String>,
+    pub idle_error: Option<String>,
 }
 
 impl Backends {
@@ -287,7 +290,9 @@ fn blind_device_from(i: &Inputs, dev_credit: &BTreeMap<i64, Vec<Interval>>) -> O
         for (k, b) in reports.iter().enumerate() {
             if b.blind() {
                 let until = reports.get(k + 1).map_or(f64::INFINITY, |n| n.ts);
-                blind.push(((b.ts, until), format!("focus {}, idle {}", or_none(&b.focus), or_none(&b.idle))));
+                let because = |e: &Option<String>| e.as_deref().map(|e| format!(" because {e}")).unwrap_or_default();
+                let what = format!("focus {}{}, idle {}{}", or_none(&b.focus), because(&b.focus_error), or_none(&b.idle), because(&b.idle_error));
+                blind.push(((b.ts, until), what));
             }
         }
         let mut secs = 0.0;
@@ -451,11 +456,13 @@ const IDLE_TS: &str = "
     ) x GROUP BY device_id ORDER BY device_id";
 
 const BACKENDS: &str = "
-    SELECT device_id, ts, COALESCE(body->>'focus', ''), COALESCE(body->>'idle', '') FROM events
+    SELECT device_id, ts, COALESCE(body->>'focus', ''), COALESCE(body->>'idle', ''), left(body->>'focus_error', 300),
+           left(body->>'idle_error', 300) FROM events
     WHERE device_id = ANY($1) AND kind = 'backends' AND ts >= $2 AND ts < $3
     UNION ALL
-    SELECT d.id, b.ts, b.focus, b.idle FROM unnest($1::int8[]) AS d(id) CROSS JOIN LATERAL (
-        SELECT ts, COALESCE(body->>'focus', '') AS focus, COALESCE(body->>'idle', '') AS idle FROM events
+    SELECT d.id, b.ts, b.focus, b.idle, b.focus_error, b.idle_error FROM unnest($1::int8[]) AS d(id) CROSS JOIN LATERAL (
+        SELECT ts, COALESCE(body->>'focus', '') AS focus, COALESCE(body->>'idle', '') AS idle,
+               left(body->>'focus_error', 300) AS focus_error, left(body->>'idle_error', 300) AS idle_error FROM events
         WHERE device_id = d.id AND kind = 'backends' AND ts < $2 AND ts >= $4 ORDER BY ts DESC LIMIT 1) b
     LIMIT $5";
 
@@ -600,7 +607,10 @@ pub async fn load_with(st: &St, user_id: i64, devices: &[i64], (start, end): (f6
     let presence = merge_presence_runs(presents, &idles);
     Ok(Facts {
         presence,
-        backends: backends.iter().map(|r| Backends { device_id: r.get(0), ts: r.get(1), focus: r.get(2), idle: r.get(3) }).collect(),
+        backends: backends
+            .iter()
+            .map(|r| Backends { device_id: r.get(0), ts: r.get(1), focus: r.get(2), idle: r.get(3), focus_error: r.get(4), idle_error: r.get(5) })
+            .collect(),
         late: late.iter().map(|r| LateBatch { device_id: r.get(0), received: r.get(1), first: r.get(2), last: r.get(3) }).collect(),
         saves,
         commits: commits.iter().map(|r| (r.get(0), r.get(1))).collect(),
@@ -693,7 +703,7 @@ mod tests {
     }
 
     fn seen(device_id: i64, focus: &str, idle: &str, ts: f64) -> Backends {
-        Backends { device_id, ts: D + ts, focus: focus.into(), idle: idle.into() }
+        Backends { device_id, ts: D + ts, focus: focus.into(), idle: idle.into(), focus_error: None, idle_error: None }
     }
 
     /// Backends that can see everything, reported before any credit, so only the signal under test fires.
@@ -760,6 +770,11 @@ mod tests {
         let b = one(&s, "blind_device");
         assert_eq!((b.level, b.evidence.len()), (Level::Info, 1));
         assert_eq!(b.evidence[0].text, "laptop: 1 hr of focus time (focus none, idle x11-screensaver)");
+
+        facts.backends[0].focus_error = Some("gnome-shell: the extension is off".into());
+        let s = run(&work, &facts);
+        let text = &one(&s, "blind_device").evidence[0].text;
+        assert_eq!(text, "laptop: 1 hr of focus time (focus none because gnome-shell: the extension is off, idle x11-screensaver)");
 
         facts.backends[0] = seen(1, "x11", "x11-screensaver", 1.5 * H);
         let s = run(&work, &facts);

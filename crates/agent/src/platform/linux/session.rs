@@ -118,6 +118,25 @@ impl SessionEnv {
         self.wayland_socket().is_some_and(|p| p.exists()) || self.x_display().and_then(x_socket).is_some_and(|p| p.exists())
     }
 
+    /// The desktop's name and display server, to say which desktop has no focus backend. Nothing else from the session.
+    pub fn desktop(&self) -> String {
+        let name: String = self
+            .get(XDG_CURRENT_DESKTOP)
+            .unwrap_or("unknown desktop")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' '))
+            .take(40)
+            .collect();
+        let on = if self.is_wayland() {
+            "Wayland"
+        } else if self.x_display().is_some() {
+            "X11"
+        } else {
+            "no display"
+        };
+        format!("{name}, {on}")
+    }
+
     fn runs(&self, desktop: &str) -> bool {
         self.get(XDG_CURRENT_DESKTOP).is_none_or(|d| d.to_lowercase().contains(desktop))
     }
@@ -295,6 +314,15 @@ mod tests {
         let stat = "1234 (my) prog) S 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10 18446744073709551615";
         assert_eq!(parse_start_time(stat), Some(987_654));
         assert_eq!(parse_start_time("garbage"), None);
+    }
+
+    #[test]
+    fn the_desktop_is_named_with_its_display_server_and_nothing_else() {
+        let e = SessionEnv::from_pairs(&[(XDG_CURRENT_DESKTOP, "COSMIC"), (XDG_SESSION_TYPE, "wayland"), (DISPLAY, ":0")]);
+        assert_eq!(e.desktop(), "COSMIC, Wayland");
+        let e = SessionEnv::from_pairs(&[(XDG_CURRENT_DESKTOP, "ubuntu:GNOME/$(x)"), (DISPLAY, ":0")]);
+        assert_eq!(e.desktop(), "ubuntu:GNOMEx, X11");
+        assert_eq!(SessionEnv::default().desktop(), "unknown desktop, no display");
     }
 
     #[test]

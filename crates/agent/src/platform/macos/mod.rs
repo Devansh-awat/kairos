@@ -37,7 +37,7 @@ pub fn spawn(sinks: Sinks) -> Backends {
     let foreground = ttys::spawn(sinks.foreground, hooks);
     thread::spawn(move || focus(foreground));
     let idle = if spawn_idle(sinks.events) { "cgeventsource" } else { "none" };
-    Backends { focus: "cgwindowlist", idle }
+    Backends { focus: "cgwindowlist", idle, ..Backends::NONE }
 }
 
 fn foreground((pid, window): (u32, u64)) -> Foreground {

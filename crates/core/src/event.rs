@@ -160,6 +160,11 @@ pub enum Kind {
     Backends {
         focus: String,
         idle: String,
+        /// Why no focus backend runs, when `focus` is `none` and there was more than one to try.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_error: Option<String>,
     },
     Prompt {
         words: usize,

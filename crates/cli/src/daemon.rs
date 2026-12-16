@@ -47,6 +47,8 @@ struct Live {
     focus: String,
     #[serde(default)]
     idle: String,
+    focus_error: Option<String>,
+    idle_error: Option<String>,
     #[serde(default)]
     today_secs: f64,
     paused_until: Option<f64>,
@@ -125,6 +127,12 @@ pub fn print_status() {
                 println!("paused   until {}", clock(until));
             }
             println!("watching focus {}, presence {}", s.focus, s.idle);
+            if let Some(e) = s.focus_error {
+                println!("         focus: {e}");
+            }
+            if let Some(e) = s.idle_error {
+                println!("         presence: {e}");
+            }
             match s.extension_seen_secs_ago {
                 Some(secs) => println!("browser  extension seen {secs}s ago"),
                 None => println!("browser  extension not connected"),
@@ -207,8 +215,10 @@ mod tests {
     #[test]
     fn status_json_from_the_daemon_parses() {
         let text = r#"{"version":"0.1.0","focus":"hyprland","idle":"none","today_secs":61.5,"paused_until":null,
-            "username":null,"server":null,"last_upload":null,"upload_error":null,"update":null,"extension_seen_secs_ago":4}"#;
+            "username":null,"server":null,"last_upload":null,"upload_error":null,"update":null,"extension_seen_secs_ago":4,
+            "idle_error":"no desktop session found"}"#;
         let s: Live = serde_json::from_str(text).unwrap();
         assert_eq!((s.version.as_str(), s.extension_seen_secs_ago), ("0.1.0", Some(4)));
+        assert_eq!((s.focus_error, s.idle_error.as_deref()), (None, Some("no desktop session found")));
     }
 }

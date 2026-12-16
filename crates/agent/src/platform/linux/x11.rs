@@ -15,7 +15,7 @@ use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
 use x11rb::reexports::x11rb_protocol::xauth::Family;
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 
-use super::backend::{running, Reporter, Running};
+use super::backend::{absent, running, Reporter, Running};
 use super::presence::{poll_since, Since};
 use super::session::SessionEnv;
 use crate::platform::Foreground;
@@ -45,7 +45,7 @@ const MIT_MAGIC_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 /// Connects to `DISPLAY`, authenticating with the session's `XAUTHORITY` (or `~/.Xauthority`), not the process
 /// environment, which may belong to another session.
 pub fn connect(env: &SessionEnv) -> Result<X11> {
-    let display = env.x_display().ok_or_else(|| anyhow!("no X11 display"))?;
+    let display = env.x_display().ok_or_else(|| absent("no X11 display"))?;
     let parsed = parse_display(Some(display)).map_err(|e| anyhow!("bad DISPLAY: {e:?}"))?;
     let screen = usize::from(parsed.screen);
     let mut last = None;
@@ -155,7 +155,7 @@ pub const NAME: &str = "x11";
 
 pub fn start(env: &SessionEnv, fg: Sender<Option<Foreground>>) -> Result<Running> {
     if env.is_wayland() {
-        bail!("Wayland session");
+        return Err(absent("Wayland session"));
     }
     let x = connect(env)?;
     if !x.has_window_manager() {
@@ -202,7 +202,7 @@ pub const IDLE_NAME: &str = "x11-screensaver";
 
 pub fn start_idle(env: &SessionEnv, tx: Sender<Msg>, threshold: Duration) -> Result<Running> {
     if env.is_wayland() {
-        bail!("Wayland session");
+        return Err(absent("Wayland session"));
     }
     let x = connect(env)?;
     screensaver::query_version(&x.conn, 1, 1)?.reply().context("MIT-SCREEN-SAVER is not available")?;

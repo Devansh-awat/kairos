@@ -91,7 +91,8 @@ fn daemon_line(status: &Value, now: f64) -> String {
     let text = |k: &str| status[k].as_str().filter(|s| !s.is_empty());
     let mut parts = vec![format!("running {}", text("version").unwrap_or("?"))];
     if let (Some(f), Some(i)) = (text("focus"), text("idle")) {
-        parts.push(format!("focus {f}, idle {i}"));
+        let why = |k: &str| text(k).map(|e| format!(" ({e})")).unwrap_or_default();
+        parts.push(format!("focus {f}{}, idle {i}{}", why("focus_error"), why("idle_error")));
     }
     if let Some(s) = status["today_secs"].as_f64() {
         parts.push(format!("today {}", duration(s)));
@@ -279,6 +280,8 @@ mod tests {
             "running 1.2.3, focus hyprland, idle ext-idle-notify, today 1h 23m, browser extension seen 4s ago, update: installing 1.3.0"
         );
         assert_eq!(daemon_line(&serde_json::json!({}), 1000.0), "running ?, browser extension not seen");
+        let blind = serde_json::json!({ "version": "1.2.3", "focus": "none", "idle": "mutter", "focus_error": "gnome-shell: the extension is off" });
+        assert!(daemon_line(&blind, 1000.0).starts_with("running 1.2.3, focus none (gnome-shell: the extension is off), idle mutter, "));
         let failing = serde_json::json!({
             "version": "1.2.3", "last_upload": 1000.0, "upload_error": "server answered 502", "upload_failures": 4,
             "upload_failing_since": 1300.0, "extension_seen_secs_ago": null

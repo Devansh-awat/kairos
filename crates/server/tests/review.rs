@@ -30,7 +30,7 @@ async fn seed(app: &TestApp) -> Browser<'_> {
 
     let laptop = ada.pair("ada-laptop").await;
     let mut c = Chain::default();
-    c.push(local(0.0, 9.0, 0.0), None, Kind::Backends { focus: "x11".into(), idle: "xprintidle".into() });
+    c.push(local(0.0, 9.0, 0.0), None, Kind::Backends { focus: "x11".into(), idle: "xprintidle".into(), focus_error: None, idle_error: None });
     c.editing("ada/site", local(0.0, 10.0, 0.0), local(0.0, 11.0, 0.0));
     c.push(local(0.0, 11.0, 5.0), Some("ada/site"), Kind::Commit { sha: SHA.into(), files: 3, added: 40, removed: 2, authored: None, committed: None, via: None, changes: vec![], replaces: None, not_before: None });
     c.editing("ada/other", local(0.0, 14.0, 0.0), local(0.0, 14.0, 30.0));
@@ -43,7 +43,7 @@ async fn seed(app: &TestApp) -> Browser<'_> {
 
     let desktop = ada.pair("ada-desktop").await;
     let mut c = Chain::default();
-    c.push(local(1.0, 8.0, 0.0), None, Kind::Backends { focus: "none".into(), idle: "none".into() });
+    c.push(local(1.0, 8.0, 0.0), None, Kind::Backends { focus: "none".into(), idle: "none".into(), focus_error: None, idle_error: None });
     c.editing("ada/site", local(1.0, 9.0, 0.0), local(1.0, 9.0, 20.0));
     assert_eq!(upload(app, &desktop, c.take()).await.status, StatusCode::OK);
 

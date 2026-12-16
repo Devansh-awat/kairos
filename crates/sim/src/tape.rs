@@ -40,7 +40,7 @@ impl Tape {
 
     pub fn start(&mut self, ts: f64, os: &str) {
         self.at(ts, None, Kind::Start { version: "0.1.0".into(), os: os.into() });
-        self.at(ts + 0.2, None, Kind::Backends { focus: "x11".into(), idle: "x11".into() });
+        self.at(ts + 0.2, None, Kind::Backends { focus: "x11".into(), idle: "x11".into(), focus_error: None, idle_error: None });
     }
 
     pub fn at(&mut self, ts: f64, project: Option<&str>, kind: Kind) {

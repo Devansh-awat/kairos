@@ -215,11 +215,11 @@ fn supervisor_picks_up_a_session_that_starts_late() {
     let (ftx, _frx) = mpsc::channel();
     let (etx, erx) = mpsc::channel();
     let found = super::supervisor::spawn(Sinks { foreground: ftx, events: etx });
-    assert_eq!(found, Backends::NONE);
+    assert_eq!((found.focus, found.idle), ("none", "none"));
     let deadline = Instant::now() + Duration::from_secs(90);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         if let Ok(Msg::Backends(b)) = erx.recv_timeout(left) {
-            assert_eq!(b, Backends { focus: "x11", idle: "x11-screensaver" });
+            assert_eq!(b, Backends { focus: "x11", idle: "x11-screensaver", ..Backends::NONE });
             return;
         }
     }
@@ -232,7 +232,7 @@ fn supervisor_finds_the_compositor_again_after_it_restarts() {
     let (ftx, _frx) = mpsc::channel();
     let (etx, erx) = mpsc::channel();
     let found = super::supervisor::spawn(Sinks { foreground: ftx, events: etx });
-    assert_eq!(found, Backends { focus: "sway", idle: "ext-idle-notify" });
+    assert_eq!(found, Backends { focus: "sway", idle: "ext-idle-notify", ..Backends::NONE });
     let mut lost = false;
     let deadline = Instant::now() + Duration::from_secs(120);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {

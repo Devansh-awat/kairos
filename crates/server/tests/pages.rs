@@ -98,7 +98,7 @@ fn beat(c: &mut Chain, ts: f64, at: f64, path: &str) {
 async fn june(app: &TestApp, ada: &mut Browser<'_>) {
     let laptop = ada.pair("ada-laptop").await;
     let mut c = Chain::default();
-    c.push(local(0.0, 9.0, 0.0), None, Kind::Backends { focus: "x11".into(), idle: "xprintidle".into() });
+    c.push(local(0.0, 9.0, 0.0), None, Kind::Backends { focus: "x11".into(), idle: "xprintidle".into(), focus_error: None, idle_error: None });
     agent_run(&mut c, local(0.0, 9.0, 30.0), local(0.0, 9.0, 50.0), "ada/site", "claude-code");
     c.editing("ada/site", local(0.0, 10.0, 0.0), local(0.0, 11.0, 0.0));
     edit(&mut c, local(0.0, 10.0, 30.0), "claude-code", "src/main.rs", 12, 3);
@@ -143,7 +143,7 @@ async fn june(app: &TestApp, ada: &mut Browser<'_>) {
 
     let desktop = ada.pair("ada-desktop").await;
     let mut c = Chain::default();
-    c.push(local(1.0, 8.0, 0.0), None, Kind::Backends { focus: "none".into(), idle: "none".into() });
+    c.push(local(1.0, 8.0, 0.0), None, Kind::Backends { focus: "none".into(), idle: "none".into(), focus_error: None, idle_error: None });
     c.editing("ada/site", local(1.0, 9.0, 0.0), local(1.0, 9.0, 20.0));
     assert_eq!(upload(app, &desktop, c.take()).await.status, StatusCode::OK);
 }

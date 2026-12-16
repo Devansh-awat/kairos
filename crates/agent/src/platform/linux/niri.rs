@@ -4,10 +4,10 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde::Deserialize;
 
-use super::backend::{running, Reporter, Running};
+use super::backend::{absent, running, Reporter, Running};
 use super::session::SessionEnv;
 use crate::platform::Foreground;
 
@@ -95,7 +95,7 @@ impl Windows {
 }
 
 pub fn start(env: &SessionEnv, fg: Sender<Option<Foreground>>) -> Result<Running> {
-    let path = env.niri_socket().ok_or_else(|| anyhow!("no niri socket"))?;
+    let path = env.niri_socket().ok_or_else(|| absent("no niri socket"))?;
     let mut stream = UnixStream::connect(path)?;
     stream.write_all(b"\"EventStream\"\n")?;
     let mut reader = BufReader::new(stream);

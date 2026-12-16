@@ -428,7 +428,7 @@ impl Gen<'_> {
                     1 => Kind::Diff { files: 2, added: 4, removed: 4, changes: vec![] },
                     2 => Kind::AgentCommit { session: "s1".into(), sha: None },
                     3 => Kind::ProjectAlias { from: "old/name".into() },
-                    _ => Kind::Backends { focus: "x".into(), idle: "y".into() },
+                    _ => Kind::Backends { focus: "x".into(), idle: "y".into(), focus_error: None, idle_error: None },
                 };
                 self.push(ts, Some(project), None, kind);
             }

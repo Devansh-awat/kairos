@@ -30,15 +30,15 @@ async fn frames_stay_off_until_the_flag_and_the_person_turn_them_on() {
     assert!(b.get("/settings").await.body.contains("/settings/frames"));
     let on = b.post("/settings/frames", &[("csrf", &csrf), ("on", "1")]).await;
     assert_eq!((on.status, on.location()), (StatusCode::SEE_OTHER, "/settings?done=frames_on#frames".to_string()));
-    assert_eq!(ask().await.json(), json!({ "on": true, "apps": [] }));
+    assert_eq!(ask().await.json(), json!({ "on": true, "apps": [], "share": [], "want": [] }));
     b.post("/settings/frames", &[("csrf", &csrf), ("apps", " SolveSpace.exe\nbad/name\nclip studio\n")]).await;
-    assert_eq!(ask().await.json(), json!({ "on": true, "apps": ["solvespace", "clip-studio"] }));
+    assert_eq!(ask().await.json(), json!({ "on": true, "apps": ["solvespace", "clip-studio"], "share": [], "want": [] }));
     assert!(b.get("/settings").await.body.contains("clip-studio"));
 
     app.exec("UPDATE users SET role = 'user'").await;
     assert_eq!(ask().await.json(), off, "out of the flag's audience");
     app.exec("INSERT INTO flags (name, audience) VALUES ('frames', 'everyone')").await;
-    assert_eq!(ask().await.json(), json!({ "on": true, "apps": ["solvespace", "clip-studio"] }));
+    assert_eq!(ask().await.json(), json!({ "on": true, "apps": ["solvespace", "clip-studio"], "share": [], "want": [] }));
 
     let export: Value = b.get("/settings/export").await.json();
     assert_eq!((&export["profile"]["frames_on"], &export["profile"]["frame_apps"]), (&json!(true), &json!(["solvespace", "clip-studio"])));
@@ -66,8 +66,8 @@ async fn frame_events_are_kept_and_change_no_time() {
     let before = day_seconds(&app, uid).await;
     assert!(!before.is_empty());
     for i in 0..20 {
-        let hash = (i % 2 == 0).then(|| "ab".repeat(32));
-        chain.push(t + 700.0 + i as f64 * 30.0, None, Kind::Frame { app: "blender".into(), change: Some(0.25), hash });
+        let picture = (i % 2 == 0).then(|| "ab".repeat(32));
+        chain.push(t + 700.0 + i as f64 * 30.0, None, Kind::Frame { app: "blender".into(), change: Some(0.25), picture, front: None, pointer: None });
     }
     assert_eq!(upload(&app, &laptop, chain.take()).await.status, StatusCode::OK);
     assert_eq!(app.count("SELECT count(*) FROM events e JOIN devices d ON d.id = e.device_id WHERE d.user_id = $1 AND e.kind = 'frame'", uid).await, 20);

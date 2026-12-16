@@ -58,6 +58,7 @@ pub struct Ctx {
     upstream: UpstreamOf,
     today: wakatime::Today,
     extension_seen: Mutex<Option<Instant>>,
+    frames: Option<crate::frames::page::Page>,
 }
 
 /// What the WakaTime calls need besides the editor key.
@@ -80,7 +81,8 @@ impl Ctx {
         waka: Wakatime,
     ) -> Ctx {
         let for_ports = excluded.clone();
-        Ctx::with_lookups(
+        let frames = crate::frames::page::Page::new(data.clone(), port, msgs.clone());
+        let mut ctx = Ctx::with_lookups(
             port,
             status,
             browser,
@@ -90,7 +92,9 @@ impl Ctx {
             Box::new(move || kairos_core::wakatime::state(&data).map(|s| s.key)),
             Box::new(move |entry| relay.push(entry)),
             waka,
-        )
+        );
+        ctx.frames = frames;
+        ctx
     }
 
     fn with_lookups(
@@ -119,6 +123,7 @@ impl Ctx {
             upstream: waka.upstream,
             today: wakatime::Today::default(),
             extension_seen: Mutex::new(None),
+            frames: None,
         }
     }
 
@@ -204,6 +209,9 @@ fn handle_request(ctx: &Ctx, mut request: Request) {
     };
     let url = request.url().to_string();
     let (host, origin) = (header(&request, "Host"), header(&request, "Origin"));
+    if url.starts_with("/frames/") {
+        return crate::frames::page::serve(ctx.frames.as_ref(), request, host.as_deref(), origin.as_deref());
+    }
     let (client, content_type) = (header(&request, "X-Kairos-Client"), header(&request, "Content-Type"));
     let (authorization, user_agent) = (header(&request, "Authorization"), header(&request, "User-Agent"));
     let (machine_name, timezone) = (header(&request, "X-Machine-Name"), header(&request, "Timezone"));

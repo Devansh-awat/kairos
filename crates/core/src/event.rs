@@ -24,6 +24,8 @@ pub enum Class {
     AgentApp,
     WebAgent,
     Docs,
+    /// A making app on the frames list while frames are on.
+    Making,
     #[serde(other)]
     Unknown,
 }
@@ -40,6 +42,7 @@ impl Class {
             Class::AgentApp => "agent_app",
             Class::WebAgent => "web_agent",
             Class::Docs => "docs",
+            Class::Making => "making",
             Class::Unknown => "unknown",
         }
     }
@@ -377,20 +380,52 @@ pub enum Kind {
     Exclusions {
         count: u32,
     },
-    /// A picture kairosd took of a making app's window in front (Experimental, never credited). `app` is the entry of
-    /// the frames list it matched. `change` is the share of the picture that differs from the last one of the same
-    /// window, none for the first. `hash` is the blake3 of the picture kept on the device, none when nothing changed and
-    /// no picture was kept.
+    /// A picture kairosd took of a making app's window in front (Experimental). `app` is the entry of the frames list it
+    /// matched. `change` is the share of the picture that differs from the last one of the same window, none for the
+    /// first. `picture` is the blake3 of the picture kept on the device, none when nothing changed and none was kept.
+    /// `front` is how long the window had been in front, at most the 30 seconds since the last frame.
     Frame {
         app: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         change: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        hash: Option<String>,
+        picture: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        front: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer: Option<Pointer>,
+    },
+    /// The person deleted `picture`, taken at `at`: it and the time it covers are gone.
+    FrameDeleted {
+        picture: String,
+        at: f64,
+    },
+    /// The person put `pictures` in the project `to`. `at` is when the first of them was taken.
+    FrameProject {
+        pictures: Vec<String>,
+        at: f64,
+        to: String,
     },
     #[serde(other)]
     Unknown,
 }
+
+/// Where the pointer was over a frame's window in the time it covers, sampled a few times a second. `grid` counts the
+/// samples in each cell of a 16 by 9 grid over the window (cell = row * 16 + column, cells with none left out),
+/// `outside` the samples off the window. `moved` is how far it went, in thousandths of the window's diagonal. `clicks`
+/// only where the system tells button presses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Pointer {
+    pub grid: Vec<(u8, u16)>,
+    #[serde(default)]
+    pub outside: u16,
+    pub moved: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clicks: Option<u32>,
+}
+
+pub const GRID_W: u8 = 16;
+pub const GRID_H: u8 = 9;
 
 pub const INPUT_WINDOW_SECS: f64 = 60.0;
 
@@ -439,6 +474,8 @@ impl Kind {
             Kind::Blocked { .. } => "blocked",
             Kind::Exclusions { .. } => "exclusions",
             Kind::Frame { .. } => "frame",
+            Kind::FrameDeleted { .. } => "frame_deleted",
+            Kind::FrameProject { .. } => "frame_project",
             Kind::Unknown => "unknown",
         }
     }

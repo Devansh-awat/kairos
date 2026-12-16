@@ -72,6 +72,7 @@ pub fn kind(class: &str) -> (&'static str, &'static str) {
         "reading" => ("Reading replies", "#6ee7c8"),
         "editing" => ("Editing", "#ff8fab"),
         "testing" => ("Testing", "#8fd3ff"),
+        "making" => ("Making", "#e9a6f0"),
         "terminal" => ("Terminal", "#c3c8f5"),
         "bridge" => ("Bridging time", "#a8e6a3"),
         "trip" => ("Trips", "#d0b3ff"),

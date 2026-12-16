@@ -54,7 +54,8 @@ pub fn run(status: Shared, tx: Sender<Msg>, dir: PathBuf) -> anyhow::Result<()> 
 
 impl Controller {
     pub fn view(&self) -> View {
-        let s = self.status.read().map(|g| g.clone()).unwrap_or_default();
+        let mut s = self.status.read().map(|g| g.clone()).unwrap_or_default();
+        s.frames = crate::frames::on() && crate::frames::page::url().is_some();
         let now = now();
         View { items: menu_model(&s, now), tooltip: tooltip(&s), paused: is_paused(&s, now) }
     }
@@ -62,6 +63,11 @@ impl Controller {
     pub fn act(self: &Arc<Self>, action: Action) {
         match action {
             Action::OpenDashboard => open::url(&format!("{}/me", self.server())),
+            Action::OpenFrames => {
+                if let Some(u) = crate::frames::page::url() {
+                    open::url(&u);
+                }
+            }
             Action::SignIn => self.sign_in(),
             Action::Pause(p) => match p.until(&Local::now()) {
                 Some(until) => self.send(Msg::Pause(until)),

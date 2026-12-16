@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use kairos_core::credit::{agent_runtime, credit_v6_with, credit_v7_with, credit_v8_with, credit_v9_with, credit_v10_with, credit_v11_with, credit_v12_with, credit_v13_with, credit_v14_with, total_credit_secs, unattributed_ai_secs, CreditClass, Rule, V6Params};
+use kairos_core::credit::{agent_runtime, credit_v6_with, credit_v7_with, credit_v8_with, credit_v9_with, credit_v10_with, credit_v11_with, credit_v12_with, credit_v13_with, credit_v14_with, credit_v15_with, total_credit_secs, unattributed_ai_secs, CreditClass, Rule, V6Params};
 use kairos_core::event::{load_events, log_files, verify_chain, Event, GENESIS};
 use kairos_core::{paths, total_secs};
 use anyhow::{bail, Context, Result};
@@ -60,11 +60,11 @@ fn parse(args: &[String], allow_json: bool) -> Result<Opts> {
                 let v = inline.or_else(|| it.next().cloned()).context("--date needs a value")?;
                 o.date = Some(NaiveDate::parse_from_str(&v, "%Y-%m-%d").context("--date must be YYYY-MM-DD")?);
             }
-            other => bail!("unknown argument {other:?}\nusage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9|v10|v11|v12|v13|v14] [--json [--spans [--tune KEY=VALUE]...]] | kairos verify [--date YYYY-MM-DD]"),
+            other => bail!("unknown argument {other:?}\nusage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9|v10|v11|v12|v13|v14|v15] [--json [--spans [--tune KEY=VALUE]...]] | kairos verify [--date YYYY-MM-DD]"),
         }
     }
-    if tuned && !(o.spans && matches!(o.rule, Rule::V6 | Rule::V7 | Rule::V8 | Rule::V9 | Rule::V10 | Rule::V11 | Rule::V12 | Rule::V13 | Rule::V14)) {
-        bail!("--tune needs --spans and a rule from v6 to v14");
+    if tuned && !(o.spans && matches!(o.rule, Rule::V6 | Rule::V7 | Rule::V8 | Rule::V9 | Rule::V10 | Rule::V11 | Rule::V12 | Rule::V13 | Rule::V14 | Rule::V15)) {
+        bail!("--tune needs --spans and a rule from v6 to v15");
     }
     Ok(o)
 }
@@ -76,6 +76,7 @@ struct ClassSecs {
     editing: f64,
     terminal: f64,
     testing: f64,
+    making: f64,
     docs: f64,
     web_agent: f64,
     bridging: f64,
@@ -90,6 +91,7 @@ impl ClassSecs {
             CreditClass::Editing => self.editing += secs,
             CreditClass::Terminal => self.terminal += secs,
             CreditClass::Testing => self.testing += secs,
+            CreditClass::Making => self.making += secs,
             CreditClass::WebAgent => self.web_agent += secs,
             CreditClass::Docs => self.docs += secs,
             CreditClass::Bridge => self.bridging += secs,
@@ -188,6 +190,7 @@ fn print_spans(o: &Opts) -> Result<()> {
         Rule::V12 => credit_v12_with(&events, &o.tune),
         Rule::V13 => credit_v13_with(&events, &o.tune),
         Rule::V14 => credit_v14_with(&events, &o.tune),
+        Rule::V15 => credit_v15_with(&events, &o.tune),
         rule => rule.apply(&events),
     };
     println!("{}", serde_json::to_string(&credits)?);
@@ -218,6 +221,9 @@ pub fn report(args: &[String]) -> Result<()> {
     println!("  editing          {}", dur(s.by_class.editing));
     println!("  terminal         {}", dur(s.by_class.terminal));
     println!("  testing          {}", dur(s.by_class.testing));
+    if s.by_class.making > 0.0 {
+        println!("  making           {}", dur(s.by_class.making));
+    }
     println!("  docs             {}", dur(s.by_class.docs));
     println!("  web agent        {}", dur(s.by_class.web_agent));
     println!("  bridging time    {}", dur(s.by_class.bridging));
@@ -227,20 +233,23 @@ pub fn report(args: &[String]) -> Result<()> {
     }
     println!("Agent runtime      {}", dur(s.agent_runtime_secs));
     println!("\nBy project (hours)");
+    // Making only shows for people with frames on.
+    let making = s.by_class.making > 0.0;
     println!(
-        "  {:>6} {:>6} {:>7} {:>7} {:>8} {:>7} {:>5} {:>9} {:>8} {:>5}  project",
-        "total", "typing", "reading", "editing", "terminal", "testing", "docs", "web_agent", "bridging", "trips"
+        "  {:>6} {:>6} {:>7} {:>7} {:>8} {:>7} {}{:>5} {:>9} {:>8} {:>5}  project",
+        "total", "typing", "reading", "editing", "terminal", "testing", if making { " making " } else { "" }, "docs", "web_agent", "bridging", "trips"
     );
     for p in &s.by_project {
         let c = &p.by_class;
         println!(
-            "  {:>6} {:>6} {:>7} {:>7} {:>8} {:>7} {:>5} {:>9} {:>8} {:>5}  {}",
+            "  {:>6} {:>6} {:>7} {:>7} {:>8} {:>7} {}{:>5} {:>9} {:>8} {:>5}  {}",
             hours(p.active_secs),
             hours(c.typing),
             hours(c.reading_thinking),
             hours(c.editing),
             hours(c.terminal),
             hours(c.testing),
+            if making { format!("{:>7} ", hours(c.making)) } else { String::new() },
             hours(c.docs),
             hours(c.web_agent),
             hours(c.bridging),

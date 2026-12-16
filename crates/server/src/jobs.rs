@@ -51,6 +51,11 @@ pub fn spawn(st: St) {
             if let Err(e) = cleanup(&st).await {
                 tracing::warn!(error = format!("{e:#}"), "cleanup failed");
             }
+            match crate::frames::cleanup(&st).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(pictures = n, "removed frames nobody shares"),
+                Err(e) => tracing::warn!(error = format!("{e:#}"), "frames cleanup stopped"),
+            }
         }
     });
 }

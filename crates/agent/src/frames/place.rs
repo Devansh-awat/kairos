@@ -1,0 +1,219 @@
+//! Which project a making app's window is in, from the file its title names. Titles never leave this computer: only the
+//! project id goes into the log. A full path names its project. A bare file name names the one known project folder
+//! that holds a file of that name, and nothing when none or several do.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use kairos_core::exclude::Exclusions;
+use kairos_core::project::{project_of, Project};
+use walkdir::WalkDir;
+
+const ROOTS: usize = 32;
+const CACHE_FOR: Duration = Duration::from_secs(600);
+const MAX_ENTRIES: usize = 30_000;
+const MAX_DEPTH: usize = 8;
+const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".next", "Library", "Temp", "obj"];
+const CUTS: &[&str] = &[" - ", " — ", " – ", " | ", "[", "]", "(", ")", "*", "•", "\"", "<", ">"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    Project(Project),
+    /// The file is in a folder `kairos exclude` keeps out.
+    Excluded,
+    Unknown,
+}
+
+static KNOWN: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+static NAMES: Mutex<Option<HashMap<String, (Instant, Place)>>> = Mutex::new(None);
+
+/// A project folder the person worked in, newest first.
+pub fn note_root(root: &Path, id: &str) {
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if known.first().is_some_and(|(r, i)| r == root && i == id) {
+        return;
+    }
+    known.retain(|(r, _)| r != root);
+    known.insert(0, (root.to_path_buf(), id.to_string()));
+    known.truncate(ROOTS);
+}
+
+pub fn known_projects() -> Vec<String> {
+    let mut ids: Vec<String> = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, id)| id.clone()).collect();
+    ids.dedup();
+    ids
+}
+
+pub fn of_title(title: &str, ex: &Exclusions) -> Place {
+    for path in paths(title) {
+        if ex.covers(&path) {
+            return Place::Excluded;
+        }
+        if let Some(p) = project_of(&path) {
+            return if ex.covers(&p.root) { Place::Excluded } else { Place::Project(p) };
+        }
+    }
+    let roots = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut found = Place::Unknown;
+    for name in names(title) {
+        match named(&name, &roots, ex) {
+            Place::Unknown => {}
+            place => found = place,
+        }
+        if found != Place::Unknown {
+            break;
+        }
+    }
+    found
+}
+
+fn named(name: &str, roots: &[(PathBuf, String)], ex: &Exclusions) -> Place {
+    let mut cache = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    cache.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
+    if let Some((_, place)) = cache.get(name) {
+        return place.clone();
+    }
+    let place = search(name, roots, ex);
+    cache.insert(name.to_string(), (Instant::now(), place.clone()));
+    place
+}
+
+fn search(name: &str, roots: &[(PathBuf, String)], ex: &Exclusions) -> Place {
+    let mut hits: Vec<&(PathBuf, String)> = Vec::new();
+    let mut excluded = false;
+    for found in roots {
+        let (root, id) = found;
+        if ex.covers(root) {
+            continue;
+        }
+        let walk = WalkDir::new(root).max_depth(MAX_DEPTH).into_iter().filter_entry(|e| !e.file_type().is_dir() || !SKIP.iter().any(|s| e.file_name() == *s));
+        for entry in walk.take(MAX_ENTRIES).flatten() {
+            if entry.file_type().is_file() && entry.file_name() == name {
+                if ex.covers(entry.path()) {
+                    excluded = true;
+                } else if !hits.iter().any(|(_, i)| i == id) {
+                    hits.push(found);
+                }
+            }
+        }
+    }
+    match (hits.as_slice(), excluded) {
+        ([(root, id)], false) => Place::Project(Project { id: id.clone(), root: root.clone() }),
+        ([], true) => Place::Excluded,
+        _ => Place::Unknown,
+    }
+}
+
+/// Absolute paths in a title that exist on this computer.
+fn paths(title: &str) -> Vec<PathBuf> {
+    let b = title.as_bytes();
+    let mut out = Vec::new();
+    for i in 0..b.len() {
+        let at_start = i == 0 || matches!(b[i - 1], b' ' | b'[' | b'(' | b'"' | b'\'');
+        let windows = i + 2 < b.len() && b[i].is_ascii_alphabetic() && b[i + 1] == b':' && matches!(b[i + 2], b'\\' | b'/');
+        let unix = b[i] == b'/' || (b[i] == b'~' && b.get(i + 1) == Some(&b'/'));
+        if !at_start || !(windows || unix) {
+            continue;
+        }
+        let rest = &title[i..];
+        let end = [" - ", " — ", " – ", " | ", "]", ")", "\"", "'"].iter().filter_map(|c| rest.find(c)).min().unwrap_or(rest.len());
+        let raw = rest[..end].trim().trim_end_matches(['*', ' ']);
+        let path = match raw.strip_prefix("~/") {
+            Some(r) => match dirs::home_dir() {
+                Some(h) => h.join(r),
+                None => continue,
+            },
+            None => PathBuf::from(raw),
+        };
+        if path.components().count() > 1 && path.exists() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Words in a title that look like a file name with an extension.
+fn names(title: &str) -> Vec<String> {
+    let mut pieces = vec![title.to_string()];
+    for cut in CUTS {
+        pieces = pieces.iter().flat_map(|p| p.split(cut).map(str::to_string).collect::<Vec<_>>()).collect();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for piece in &pieces {
+        let piece = piece.trim();
+        for candidate in std::iter::once(piece).chain(piece.split_whitespace()) {
+            if file_like(candidate) && !out.iter().any(|o| o == candidate) {
+                out.push(candidate.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn file_like(s: &str) -> bool {
+    let Some((stem, ext)) = s.rsplit_once('.') else { return false };
+    !stem.is_empty()
+        && s.len() <= 255
+        && (1..=12).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+        && stem.chars().any(char::is_alphabetic)
+        && !s.contains(['/', '\\', ':'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn file_names_are_found_in_titles() {
+        assert_eq!(names("test.png (2.0 MiB)  - Krita"), vec!["test.png"]);
+        assert_eq!(names("drawing.svg - Inkscape"), vec!["drawing.svg"]);
+        assert_eq!(names("*my scene.blend - Blender 4.2"), vec!["my scene.blend", "scene.blend"], "the whole name first");
+        assert_eq!(names("[board.kicad_pcb] — PCB Editor"), vec!["board.kicad_pcb"]);
+        assert!(names("Blender 4.2").is_empty());
+        assert!(names("Krita 5.3.4.1").is_empty());
+        assert!(names("Untitled - GIMP").is_empty());
+    }
+
+    #[test]
+    fn a_path_in_a_title_names_its_project_and_an_excluded_one_none() {
+        let home = std::env::temp_dir().join(format!("kairos-place-{}", std::process::id()));
+        let game = home.join("game");
+        fs::create_dir_all(game.join("art")).unwrap();
+        fs::create_dir_all(game.join(".git")).unwrap();
+        fs::write(game.join("art").join("ship.blend"), "x").unwrap();
+        let title = format!("Blender [{}]", game.join("art").join("ship.blend").display());
+        let none = Exclusions::default();
+        assert_eq!(of_title(&title, &none), Place::Project(Project { id: "game".into(), root: game.clone() }));
+        let ex = Exclusions { roots: vec![game.clone()] };
+        assert_eq!(of_title(&title, &ex), Place::Excluded);
+        assert_eq!(of_title("Blender [/nowhere/at/all/x.blend]", &none), Place::Unknown);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_bare_name_names_the_one_project_that_holds_it() {
+        let home = std::env::temp_dir().join(format!("kairos-place-names-{}", std::process::id()));
+        let (a, b) = (home.join("a"), home.join("b"));
+        for d in [&a, &b] {
+            fs::create_dir_all(d.join("node_modules")).unwrap();
+        }
+        fs::write(a.join("ship.kra"), "x").unwrap();
+        fs::write(a.join("same.kra"), "x").unwrap();
+        fs::write(b.join("same.kra"), "x").unwrap();
+        fs::write(b.join("node_modules").join("hidden.kra"), "x").unwrap();
+        let roots = vec![(a.clone(), "ada/a".to_string()), (b.clone(), "ada/b".to_string())];
+        let none = Exclusions::default();
+        assert_eq!(search("ship.kra", &roots, &none), Place::Project(Project { id: "ada/a".into(), root: a.clone() }));
+        assert_eq!(search("same.kra", &roots, &none), Place::Unknown, "two projects hold it");
+        assert_eq!(search("hidden.kra", &roots, &none), Place::Unknown);
+        let ex = Exclusions { roots: vec![a.join("ship.kra")] };
+        assert_eq!(search("ship.kra", &roots, &ex), Place::Excluded);
+        fs::remove_dir_all(&home).unwrap();
+    }
+}

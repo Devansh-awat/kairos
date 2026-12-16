@@ -15,24 +15,35 @@ mod tabs;
 mod ttys;
 #[cfg(windows)]
 mod windows;
-// Only in tests until it has run on real Windows desktops (Blender, covered and minimized windows).
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 mod windows_capture;
 
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use linux::{capture, classify, process_cwd, spawn};
+pub use linux::{capture, classify, pointer, pointer_every, process_cwd, spawn};
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
 pub use macos::{classify, process_cwd, spawn};
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub use windows::{classify, process_cwd, spawn};
+#[cfg(windows)]
+pub use windows_capture::{capture, pointer, pointer_every};
 
 /// A picture of the window in front for frames, None when `window` of `pid` is no longer in front.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub fn capture(_backend: &str, _window: u64, _pid: u32) -> anyhow::Result<Option<crate::frames::Image>> {
-    anyhow::bail!("frames work only on Linux for now")
+    anyhow::bail!("frames don't work on macOS yet")
+}
+
+#[cfg(target_os = "macos")]
+pub fn pointer(_backend: &str, _window: u64, _pid: u32) -> Option<crate::frames::Spot> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn pointer_every(_backend: &str) -> Option<std::time::Duration> {
+    None
 }
 
 /// Turns idle-time readings into the instant of the newest input, once for each reading that shows new input.

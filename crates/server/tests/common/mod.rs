@@ -6,6 +6,7 @@ pub use sse::Events;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
@@ -14,6 +15,7 @@ use axum::Router;
 use http_body_util::BodyExt;
 use kairos_core::event::{Class, Event, Kind, GENESIS};
 use kairos_server::config::Config;
+use kairos_server::r2::R2;
 use kairos_server::util::urlenc;
 use kairos_server::{db, router, App, St};
 use serde_json::{json, Value};
@@ -66,6 +68,10 @@ impl TestApp {
     }
 
     pub async fn with(extra: &[(&str, &str)]) -> TestApp {
+        TestApp::with_storage(extra, None).await
+    }
+
+    pub async fn with_storage(extra: &[(&str, &str)], r2: Option<R2>) -> TestApp {
         let base = std::env::var("KAIROS_TEST_DATABASE_URL").expect("KAIROS_TEST_DATABASE_URL is set");
         let schema = format!("t_{}", random_hex());
         let (client, conn) = tokio_postgres::connect(&base, NoTls).await.unwrap();
@@ -91,7 +97,10 @@ impl TestApp {
             vars.insert(k.to_string(), v.to_string());
         }
         let config = Config::from_vars(|k| vars.get(k).cloned()).unwrap();
-        let st = App::new(config, pool).unwrap();
+        let mut st = App::new(config, pool).unwrap();
+        if r2.is_some() {
+            Arc::get_mut(&mut st).unwrap().r2 = r2;
+        }
         let app = router(st.clone());
         let served = app.clone().into_make_service_with_connect_info::<SocketAddr>();
         let served = tokio::spawn(async move { axum::serve(listener, served).await }).abort_handle();

@@ -1,10 +1,15 @@
 //! Frames, experimental and opt-in. Every 30 seconds while a making app (Blender, Krita, KiCad, ...) or the person's own
 //! program is the window in front and there was input, kairosd keeps a small picture of that window's own content in
-//! the frames folder on this computer. Only the picture's blake3 and how much the window changed go into the log. Never
-//! credited.
+//! the frames folder on this computer, with where the pointer went over it. The log gets the picture's blake3, how much
+//! the window changed and the pointer counts, never the picture.
+
+pub mod page;
+mod place;
+mod share;
 
 use std::collections::{HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -15,9 +20,11 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
 use kairos_core::account::{self, Account};
-use kairos_core::event::{Class, Event, Kind};
+use kairos_core::event::{Class, Event, Kind, Pointer, GRID_H, GRID_W};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+
+pub use place::{known_projects, note_root, of_title, Place};
 
 use crate::classify::{is_browser, is_one_of, is_terminal, normalize, titles_matter};
 use crate::diag::diag;
@@ -38,6 +45,8 @@ const QUALITY: u8 = 70;
 const PIXEL_STEP: u8 = 16;
 const REMEMBER: usize = 8;
 const MAX_EXTRA: usize = 50;
+pub const INDEX: &str = "frames.jsonl";
+const CELLS: usize = GRID_W as usize * GRID_H as usize;
 
 // Lowercase executable names and window classes, matched like the other app lists (`gimp` also takes `gimp-2.10`).
 const APPS: &[&str] = &[
@@ -53,6 +62,79 @@ pub struct Image {
     pub w: u32,
     pub h: u32,
     pub rgb: Vec<u8>,
+}
+
+/// Where the pointer is over a window, in the window's own pixels (off it when outside 0..w, 0..h), and whether a
+/// button is down where the system tells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spot {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub down: Option<bool>,
+}
+
+/// The pointer samples of one window since the last frame.
+#[derive(Debug, Clone, PartialEq)]
+struct Trail {
+    window: u64,
+    grid: [u16; CELLS],
+    outside: u16,
+    moved: f64,
+    last: Option<(f64, f64)>,
+    clicks: u32,
+    buttons: bool,
+    down: bool,
+    samples: u32,
+}
+
+impl Default for Trail {
+    fn default() -> Trail {
+        Trail { window: 0, grid: [0; CELLS], outside: 0, moved: 0.0, last: None, clicks: 0, buttons: false, down: false, samples: 0 }
+    }
+}
+
+impl Trail {
+    fn add(&mut self, window: u64, s: &Spot) {
+        if window != self.window {
+            *self = Trail { window, ..Trail::default() };
+        }
+        if !(s.w >= 1.0 && s.h >= 1.0 && s.x.is_finite() && s.y.is_finite()) {
+            return;
+        }
+        self.samples += 1;
+        let (rx, ry) = (s.x / s.w, s.y / s.h);
+        if (0.0..1.0).contains(&rx) && (0.0..1.0).contains(&ry) {
+            let cell = (ry * f64::from(GRID_H)) as usize * GRID_W as usize + (rx * f64::from(GRID_W)) as usize;
+            self.grid[cell] = self.grid[cell].saturating_add(1);
+        } else {
+            self.outside = self.outside.saturating_add(1);
+        }
+        if let Some((lx, ly)) = self.last {
+            self.moved += (s.x - lx).hypot(s.y - ly) / s.w.hypot(s.h);
+        }
+        self.last = Some((s.x, s.y));
+        if let Some(down) = s.down {
+            self.buttons = true;
+            if down && !self.down {
+                self.clicks += 1;
+            }
+            self.down = down;
+        }
+    }
+
+    /// The counts for a frame of `window`, starting over (where the pointer was and whether a button is held stay).
+    fn take(&mut self, window: u64) -> Option<Pointer> {
+        let out = (self.window == window && self.samples > 0).then(|| Pointer {
+            grid: self.grid.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| (i as u8, *n)).collect(),
+            outside: self.outside,
+            moved: (self.moved * 1000.0).round().min(f64::from(u32::MAX)) as u32,
+            clicks: self.buttons.then_some(self.clicks),
+        });
+        *self = Trail { window: self.window, last: self.last, down: self.down, ..Trail::default() };
+        out
+    }
 }
 
 /// Box-filters 4-byte pixels (BGRx when `bgr`, else RGBx) down to at most `MAX_W` wide.
@@ -98,14 +180,24 @@ pub struct Target {
     pub wclass: String,
     pub class: Class,
     pub project: Option<String>,
+    /// When the window came to front.
+    pub since: f64,
 }
 
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
 static INPUT: AtomicU64 = AtomicU64::new(0);
 static APPS_ON: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
+/// The focus thread calls this on every look, so a window that stays in front keeps when it came to front.
 pub fn set_target(t: Option<Target>) {
-    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = t;
+    let mut held = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+    let t = t.map(|mut t| {
+        if let Some(old) = held.as_ref().filter(|o| o.window == t.window && o.pid == t.pid) {
+            t.since = old.since;
+        }
+        t
+    });
+    *held = t;
 }
 
 fn target() -> Option<Target> {
@@ -121,26 +213,48 @@ fn last_input() -> f64 {
     f64::from_bits(INPUT.load(Ordering::Relaxed))
 }
 
-/// The list entry a window matches, or the program's own name for a window of the person's project. Never a browser,
-/// terminal, editor or agent app (code and prompts stay private), whatever the person added.
-pub fn pick(t: &Target, extra: &[String]) -> Option<String> {
-    let wclass = t.wclass.to_lowercase();
-    let name = t.name.as_str();
+/// The entry of the frames list (or of the apps the person added) a window matches. Never a browser, terminal, editor
+/// or agent app (code and prompts stay private), whatever the person added.
+fn listed(name: &str, wclass: &str, extra: &[String]) -> Option<String> {
+    let wclass = wclass.to_lowercase();
     if name.is_empty() || is_browser(name, &wclass) || is_terminal(name, &wclass) || titles_matter(name, &wclass) {
         return None;
     }
-    if !matches!(t.class, Class::Other | Class::Testing) {
-        return None;
-    }
-    let listed = |set: &[&str]| [name, wclass.as_str()].into_iter().find_map(|n| set.iter().find(|a| is_one_of(&[**a], n)).map(|a| a.to_string()));
+    let find = |set: &[&str]| [name, wclass.as_str()].into_iter().find_map(|n| set.iter().find(|a| is_one_of(&[**a], n)).map(|a| a.to_string()));
     let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
-    listed(APPS).or_else(|| listed(&extra)).or_else(|| (t.class == Class::Testing && t.project.is_some()).then(|| name.to_string()))
+    find(APPS).or_else(|| find(&extra))
 }
 
-#[derive(Serialize, Deserialize, Default)]
+/// While frames are on, the list entry a window of class Other matches: such a window is a making app's.
+pub fn making_app(name: &str, wclass: &str) -> Option<String> {
+    listed(name, wclass, &apps_on()?)
+}
+
+/// What a frame of the window in front is of: a making app's window, or the person's own program in its project (by its
+/// list entry when it has one, else its program name).
+pub fn pick(t: &Target, extra: &[String]) -> Option<String> {
+    match t.class {
+        Class::Making => listed(&t.name, &t.wclass, extra),
+        Class::Testing if t.project.is_some() => {
+            let wclass = t.wclass.to_lowercase();
+            if t.name.is_empty() || is_browser(&t.name, &wclass) || is_terminal(&t.name, &wclass) || titles_matter(&t.name, &wclass) {
+                return None;
+            }
+            listed(&t.name, &t.wclass, extra).or_else(|| Some(t.name.clone()))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct Settings {
     apps: Vec<String>,
+    /// Projects whose frames the person shares.
+    #[serde(default)]
+    share: Vec<String>,
 }
+
+static SHARE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn settings_file(dir: &Path) -> PathBuf {
     dir.join(SETTINGS_FILE)
@@ -151,6 +265,15 @@ fn apps_on() -> Option<Vec<String>> {
     APPS_ON.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub fn on() -> bool {
+    APPS_ON.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// The projects whose frames go to the server.
+pub fn shared() -> Vec<String> {
+    SHARE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 fn clean(apps: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out: Vec<String> = apps.iter().map(|a| normalize(a.trim())).filter(|a| !a.is_empty() && a.len() <= 100 && seen.insert(a.clone())).collect();
@@ -158,23 +281,25 @@ fn clean(apps: Vec<String>) -> Vec<String> {
     out
 }
 
-fn set(dir: &Path, apps: Option<Vec<String>>) {
-    let apps = apps.map(clean);
+fn set(dir: &Path, settings: Option<Settings>) {
+    let settings = settings.map(|s| Settings { apps: clean(s.apps), share: s.share });
     let file = settings_file(dir);
-    let stored = match &apps {
-        Some(a) => serde_json::to_string(&Settings { apps: a.clone() }).map_err(std::io::Error::from).and_then(|s| fs::write(&file, s)),
+    let stored = match &settings {
+        Some(s) => serde_json::to_string(s).map_err(std::io::Error::from).and_then(|j| fs::write(&file, j)),
         None => fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
     };
     if let Err(e) = stored {
         diag!("kairosd: could not save {SETTINGS_FILE}: {e}");
     }
-    *APPS_ON.lock().unwrap_or_else(|e| e.into_inner()) = apps;
+    *SHARE.lock().unwrap_or_else(|e| e.into_inner()) = settings.as_ref().map(|s| s.share.clone()).unwrap_or_default();
+    *APPS_ON.lock().unwrap_or_else(|e| e.into_inner()) = settings.map(|s| s.apps);
 }
 
 /// Picks up whether frames were on when kairosd last ran.
 pub fn init(dir: &Path) {
-    let apps = fs::read_to_string(settings_file(dir)).ok().and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| clean(s.apps));
-    *APPS_ON.lock().unwrap_or_else(|e| e.into_inner()) = apps;
+    let settings = fs::read_to_string(settings_file(dir)).ok().and_then(|s| serde_json::from_str::<Settings>(&s).ok());
+    *SHARE.lock().unwrap_or_else(|e| e.into_inner()) = settings.as_ref().map(|s| s.share.clone()).unwrap_or_default();
+    *APPS_ON.lock().unwrap_or_else(|e| e.into_inner()) = settings.map(|s| clean(s.apps));
 }
 
 #[derive(Deserialize)]
@@ -182,6 +307,11 @@ struct Answer {
     on: bool,
     #[serde(default)]
     apps: Vec<String>,
+    #[serde(default)]
+    share: Vec<String>,
+    /// Pictures of shared projects the server doesn't have yet.
+    #[serde(default)]
+    want: Vec<String>,
 }
 
 enum Fail {
@@ -189,17 +319,17 @@ enum Fail {
     Rejected,
 }
 
-fn ask(acct: &Account, client: &reqwest::blocking::Client) -> Result<Option<Vec<String>>, Fail> {
+fn ask(acct: &Account, client: &reqwest::blocking::Client) -> Result<(Option<Settings>, Vec<String>), Fail> {
     let url = format!("{}/api/v1/frames", acct.server.trim_end_matches('/'));
     let res = client.get(&url).bearer_auth(&acct.token).send().map_err(|e| Fail::Retry(e.to_string()))?;
     match res.status() {
         StatusCode::OK => {
             let a: Answer = res.json().map_err(|e| Fail::Retry(format!("unreadable answer: {e}")))?;
-            Ok(a.on.then_some(a.apps))
+            Ok(if a.on { (Some(Settings { apps: a.apps, share: a.share }), a.want) } else { (None, Vec::new()) })
         }
         StatusCode::UNAUTHORIZED => Err(Fail::Rejected),
         // A server from before frames: they stay off.
-        StatusCode::NOT_FOUND => Ok(None),
+        StatusCode::NOT_FOUND => Ok((None, Vec::new())),
         s => Err(Fail::Retry(format!("server answered {s}"))),
     }
 }
@@ -211,6 +341,7 @@ fn poll(dir: PathBuf) {
     };
     let mut halted: Option<Account> = None;
     let mut told: Option<String> = None;
+    let mut share_told: Option<String> = None;
     let mut wait = POLL_FIRST;
     loop {
         thread::sleep(wait);
@@ -223,9 +354,21 @@ fn poll(dir: PathBuf) {
             continue;
         }
         match ask(&acct, client.get()) {
-            Ok(apps) => {
-                set(&dir, apps);
+            Ok((settings, want)) => {
+                set(&dir, settings);
                 told = None;
+                if !want.is_empty() {
+                    match share::send(&acct, client.get(), &dir, &want) {
+                        Ok(_) => share_told = None,
+                        Err(e) => {
+                            if share_told.as_ref() != Some(&e) {
+                                diag!("kairosd: sharing frames stopped: {e}, trying again in {}s", POLL_EVERY.as_secs());
+                            }
+                            client.mark();
+                            share_told = Some(e);
+                        }
+                    }
+                }
             }
             Err(Fail::Retry(e)) => {
                 if told.as_ref() != Some(&e) {
@@ -242,9 +385,35 @@ fn poll(dir: PathBuf) {
     }
 }
 
-fn day_dir(dir: &Path, ts: f64) -> PathBuf {
+pub fn day_dir(dir: &Path, ts: f64) -> PathBuf {
     let day = Local.timestamp_opt(ts as i64, 0).single().map_or_else(|| "unknown".into(), |t| t.format("%Y-%m-%d").to_string());
     dir.join(DIR).join(day)
+}
+
+/// A line of a day's index: a frame, or what the person did to frames of that day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Line {
+    pub ts: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(flatten)]
+    pub kind: Kind,
+}
+
+/// Adds a line to the index of the day `day_of` is in.
+pub fn note(dir: &Path, day_of: f64, line: &Line) -> Result<()> {
+    let day = day_dir(dir, day_of);
+    fs::create_dir_all(&day)?;
+    let mut f = OpenOptions::new().create(true).append(true).open(day.join(INDEX))?;
+    let mut json = serde_json::to_vec(line)?;
+    json.push(b'\n');
+    f.write_all(&json)?;
+    Ok(())
+}
+
+/// A day's index, lines that don't read skipped.
+pub fn lines(day: &Path) -> Vec<Line> {
+    fs::read_to_string(day.join(INDEX)).map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
 }
 
 /// Writes the picture as a JPEG named by its blake3, which is what goes into the log.
@@ -274,31 +443,65 @@ fn prune(dir: &Path, today: NaiveDate) {
 }
 
 type Capture = fn(&str, u64, u32) -> Result<Option<Image>>;
+type Point = fn(&str, u64, u32) -> Option<Spot>;
+type PointEvery = fn(&str) -> Option<Duration>;
 
 struct Taker {
     dir: PathBuf,
     capture: Capture,
+    point: Point,
+    point_every: PointEvery,
     seen: VecDeque<(u64, Image)>,
     told: Option<String>,
     pruned: f64,
+    trail: Trail,
 }
 
 impl Taker {
+    fn new(dir: PathBuf, capture: Capture, point: Point, point_every: PointEvery) -> Taker {
+        Taker { dir, capture, point, point_every, seen: VecDeque::new(), told: None, pruned: 0.0, trail: Trail::default() }
+    }
+
+    /// The window in front, its list entry and the focus backend when a frame of it would be taken now.
+    fn ready(status: &Shared, ts: f64, extra: &[String]) -> Option<(Target, String, &'static str)> {
+        let (paused, backend) = status.read().map(|s| (s.paused_until.is_some_and(|u| u > ts), s.focus)).unwrap_or((true, "none"));
+        if paused || ts - last_input() > INPUT_WITHIN {
+            return None;
+        }
+        let t = target()?;
+        let app = pick(&t, extra)?;
+        Some((t, app, backend))
+    }
+
+    /// How long until the next look at the pointer, None while no frame would be taken.
+    fn sample_every(&self, status: &Shared, ts: f64) -> Option<Duration> {
+        let (_, _, backend) = Taker::ready(status, ts, &apps_on()?)?;
+        (self.point_every)(backend)
+    }
+
+    fn sample(&mut self, status: &Shared, ts: f64) {
+        let Some(extra) = apps_on() else { return };
+        let Some((t, _, backend)) = Taker::ready(status, ts, &extra) else { return };
+        if let Some(spot) = (self.point)(backend, t.window, t.pid) {
+            self.trail.add(t.window, &spot);
+        }
+    }
+
     fn tick(&mut self, status: &Shared, tx: &Sender<Msg>, ts: f64) -> bool {
         let Some(extra) = apps_on() else {
             self.seen.clear();
+            self.trail = Trail::default();
             return true;
         };
         if ts - self.pruned > 3600.0 {
             prune(&self.dir, Local::now().date_naive());
             self.pruned = ts;
         }
-        let (paused, backend) = status.read().map(|s| (s.paused_until.is_some_and(|u| u > ts), s.focus)).unwrap_or((true, "none"));
-        if paused || ts - last_input() > INPUT_WITHIN {
+        let Some((t, app, backend)) = Taker::ready(status, ts, &extra) else {
+            self.trail = Trail::default();
             return true;
-        }
-        let Some(t) = target() else { return true };
-        let Some(app) = pick(&t, &extra) else { return true };
+        };
+        let pointer = self.trail.take(t.window);
         let img = match (self.capture)(backend, t.window, t.pid) {
             Ok(Some(img)) => img,
             Ok(None) => return true,
@@ -313,7 +516,7 @@ impl Taker {
         };
         self.told = None;
         let change = self.seen.iter().find(|(w, _)| *w == t.window).and_then(|(_, before)| change(before, &img));
-        let hash = if change == Some(0.0) {
+        let picture = if change == Some(0.0) {
             None
         } else {
             match keep(&self.dir, ts, &img) {
@@ -327,7 +530,13 @@ impl Taker {
         self.seen.retain(|(w, _)| *w != t.window);
         self.seen.push_front((t.window, img));
         self.seen.truncate(REMEMBER);
-        tx.send(Msg::Event(Event::new(ts, t.project, Kind::Frame { app, change, hash }))).is_ok()
+        let front = ((ts - t.since).clamp(0.0, EVERY) * 10.0).round() / 10.0;
+        let kind = Kind::Frame { app, change, picture, front: Some(front), pointer };
+        let line = Line { ts, project: t.project.clone(), kind: kind.clone() };
+        if let Err(e) = note(&self.dir, ts, &line) {
+            diag!("kairosd: could not note a frame: {e:#}");
+        }
+        tx.send(Msg::Event(Event::new(ts, t.project, kind))).is_ok()
     }
 }
 
@@ -335,12 +544,19 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
     let polled = dir.clone();
     thread::spawn(move || poll(polled));
     thread::spawn(move || {
-        let mut taker = Taker { dir, capture: platform::capture, seen: VecDeque::new(), told: None, pruned: 0.0 };
+        let mut taker = Taker::new(dir, platform::capture, platform::pointer, platform::pointer_every);
         loop {
             let t = now();
-            thread::sleep(Duration::from_secs_f64(EVERY - t.rem_euclid(EVERY)));
-            if !taker.tick(&status, &tx, now()) {
-                return;
+            let next = t - t.rem_euclid(EVERY) + EVERY;
+            let wait = taker.sample_every(&status, t).map_or(next - t, |d| d.as_secs_f64().min(next - t));
+            thread::sleep(Duration::from_secs_f64(wait.max(0.0)));
+            let t = now();
+            if t >= next - 0.005 {
+                if !taker.tick(&status, &tx, t) {
+                    return;
+                }
+            } else {
+                taker.sample(&status, t);
             }
         }
     });
@@ -351,30 +567,67 @@ mod tests {
     use super::*;
 
     fn t(name: &str, wclass: &str, class: Class, project: Option<&str>) -> Target {
-        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into) }
+        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into), since: 0.0 }
     }
 
     #[test]
     fn listed_apps_added_apps_and_project_programs_are_picked() {
-        assert_eq!(pick(&t("blender", "Blender", Class::Other, None), &[]), Some("blender".into()));
-        assert_eq!(pick(&t("gimp-2.10", "Gimp-2.10", Class::Other, None), &[]), Some("gimp".into()));
+        assert_eq!(pick(&t("blender", "Blender", Class::Making, None), &[]), Some("blender".into()));
+        assert_eq!(pick(&t("gimp-2.10", "Gimp-2.10", Class::Making, None), &[]), Some("gimp".into()));
         assert_eq!(pick(&t("inkscape", "org.inkscape.Inkscape", Class::Testing, Some("art")), &[]), Some("inkscape".into()));
-        assert_eq!(pick(&t("solvespace", "SolveSpace", Class::Other, None), &["solvespace".into()]), Some("solvespace".into()));
+        assert_eq!(pick(&t("solvespace", "SolveSpace", Class::Making, None), &["solvespace".into()]), Some("solvespace".into()));
         assert_eq!(pick(&t("python3", "pygame", Class::Testing, Some("game")), &[]), Some("python3".into()));
-        assert_eq!(pick(&t("solvespace", "SolveSpace", Class::Other, None), &[]), None);
+        assert_eq!(pick(&t("solvespace", "SolveSpace", Class::Making, None), &[]), None);
         assert_eq!(pick(&t("python3", "pygame", Class::Testing, None), &[]), None);
+        assert_eq!(pick(&t("blender", "Blender", Class::Other, None), &[]), None, "Other stays out: frames off or an excluded file");
     }
 
     #[test]
     fn browsers_terminals_editors_and_agent_apps_never_are_even_when_added() {
         let added: Vec<String> = ["firefox", "kitty", "code", "codex", "godot", "google-chrome"].map(String::from).to_vec();
         for (name, wclass) in [("firefox", "firefox"), ("kitty", "kitty"), ("code", "Code"), ("codex", "Codex"), ("godot", "Godot"), ("chrome", "google-chrome")] {
-            for class in [Class::Other, Class::Testing] {
+            for class in [Class::Making, Class::Testing] {
                 assert_eq!(pick(&t(name, wclass, class, Some("p")), &added), None, "{name}");
             }
+            assert_eq!(listed(name, wclass, &added), None, "{name}");
         }
         assert_eq!(pick(&t("blender", "Blender", Class::Editor, None), &[]), None);
         assert_eq!(pick(&t("blender", "Blender", Class::Docs, None), &[]), None);
+    }
+
+    #[test]
+    fn a_window_that_stays_in_front_keeps_when_it_came() {
+        let _g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        set_target(Some(Target { since: 100.0, ..t("blender", "Blender", Class::Making, None) }));
+        set_target(Some(Target { since: 150.0, ..t("blender", "Blender", Class::Making, Some("p")) }));
+        assert_eq!(target().unwrap().since, 100.0);
+        set_target(Some(Target { window: 9, since: 160.0, ..t("blender", "Blender", Class::Making, None) }));
+        assert_eq!(target().unwrap().since, 160.0);
+        set_target(None);
+    }
+
+    #[test]
+    fn the_trail_counts_cells_distance_and_clicks() {
+        let mut trail = Trail::default();
+        let at = |x: f64, y: f64, down: Option<bool>| Spot { x, y, w: 1600.0, h: 900.0, down };
+        trail.add(7, &at(0.0, 0.0, Some(false)));
+        trail.add(7, &at(1599.0, 899.0, Some(true)));
+        trail.add(7, &at(1599.0, 899.0, Some(true)));
+        trail.add(7, &at(-5.0, 10.0, Some(false)));
+        trail.add(7, &at(800.0, 450.0, Some(true)));
+        let p = trail.take(7).unwrap();
+        assert_eq!(p.grid, vec![(0, 1), (4 * 16 + 8, 1), (143, 2)]);
+        assert_eq!((p.outside, p.clicks), (1, Some(2)));
+        let diag = 1600f64.hypot(900.0);
+        let expect = (1599f64.hypot(899.0) + 1604f64.hypot(889.0) + 805f64.hypot(440.0)) / diag;
+        assert_eq!(p.moved, (expect * 1000.0).round() as u32);
+        assert_eq!(trail.take(7), None, "taken");
+        trail.add(7, &at(800.0, 450.0, Some(true)));
+        assert_eq!(trail.take(7).unwrap().clicks, Some(0), "still held, not a new click");
+        trail.add(8, &Spot { down: None, ..at(10.0, 10.0, None) });
+        assert_eq!(trail.take(7), None, "another window");
+        trail.add(8, &Spot { down: None, ..at(10.0, 10.0, None) });
+        assert_eq!(trail.take(8).unwrap().clicks, None, "Hyprland can't tell");
     }
 
     #[test]
@@ -432,6 +685,14 @@ mod tests {
         Ok(Some(picture(*SHOWN.lock().unwrap())))
     }
 
+    fn here(_: &str, _: u64, _: u32) -> Option<Spot> {
+        Some(Spot { x: 10.0, y: 10.0, w: 100.0, h: 100.0, down: Some(false) })
+    }
+
+    fn often(_: &str) -> Option<Duration> {
+        Some(Duration::from_millis(100))
+    }
+
     #[test]
     fn frames_are_taken_only_while_on_with_input_and_a_listed_app_in_front() {
         let _g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,37 +702,51 @@ mod tests {
         let status = crate::status::shared();
         status.write().unwrap().focus = "hyprland";
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut taker = Taker { dir: dir.clone(), capture: fake, seen: VecDeque::new(), told: None, pruned: 0.0 };
+        let mut taker = Taker::new(dir.clone(), fake, here, often);
         let ts = 1_800_000_000.0;
-        let mut take = |at: f64| {
+        let take = |taker: &mut Taker, at: f64| {
             assert!(taker.tick(&status, &tx, at));
             rx.try_recv().ok().map(|m| match m {
-                Msg::Event(Event { kind: Kind::Frame { app, change, hash }, project, .. }) => (app, change, hash, project),
+                Msg::Event(Event { kind: Kind::Frame { app, change, picture, front, pointer }, project, .. }) => (app, change, picture, project, front, pointer),
                 _ => panic!("not a frame"),
             })
         };
-        set_target(Some(t("blender", "Blender", Class::Testing, Some("cube"))));
+        set_target(None);
+        set_target(Some(Target { since: ts - 12.0, ..t("blender", "Blender", Class::Making, Some("cube")) }));
         saw_input(ts);
         set(&dir, None);
-        assert_eq!(take(ts), None, "off");
-        set(&dir, Some(vec![]));
-        let (app, change, hash, project) = take(ts + 1.0).unwrap();
-        assert_eq!((app.as_str(), change, project.as_deref()), ("blender", None, Some("cube")));
-        assert!(day_dir(&dir, ts).join(format!("{}.jpg", hash.unwrap())).exists());
-        let (_, change, hash, _) = take(ts + 2.0).unwrap();
-        assert_eq!((change, hash), (Some(0.0), None), "nothing changed, nothing kept");
+        assert_eq!(taker.sample_every(&status, ts), None, "off, no sampling");
+        assert_eq!(take(&mut taker, ts), None, "off");
+        set(&dir, Some(Settings::default()));
+        assert_eq!(taker.sample_every(&status, ts), Some(Duration::from_millis(100)));
+        taker.sample(&status, ts + 0.1);
+        taker.sample(&status, ts + 0.2);
+        let (app, change, picture, project, front, pointer) = take(&mut taker, ts + 1.0).unwrap();
+        assert_eq!((app.as_str(), change, project.as_deref(), front), ("blender", None, Some("cube"), Some(13.0)));
+        assert_eq!(pointer, Some(Pointer { grid: vec![(1, 2)], outside: 0, moved: 0, clicks: Some(0) }));
+        let picture = picture.unwrap();
+        assert!(day_dir(&dir, ts).join(format!("{picture}.jpg")).exists());
+        let index = lines(&day_dir(&dir, ts));
+        assert_eq!(index.len(), 1);
+        assert!(matches!(&index[0].kind, Kind::Frame { picture: Some(p), .. } if *p == picture));
+        assert_eq!(index[0].project.as_deref(), Some("cube"));
+        let (_, change, picture, _, front, pointer) = take(&mut taker, ts + 2.0).unwrap();
+        assert_eq!((change, picture, front, pointer), (Some(0.0), None, Some(14.0), None), "nothing changed, nothing kept, no samples");
         *SHOWN.lock().unwrap() = 200;
-        let (_, change, hash, _) = take(ts + 3.0).unwrap();
-        assert_eq!(change, Some(1.0));
-        assert!(hash.is_some());
-        assert_eq!(take(ts + INPUT_WITHIN + 1.0), None, "no input for a while");
+        saw_input(ts + 39.0);
+        let (_, change, picture, _, front, _) = take(&mut taker, ts + 40.0).unwrap();
+        assert_eq!((change, front), (Some(1.0), Some(EVERY)));
+        assert!(picture.is_some());
+        let later = ts + 39.0 + INPUT_WITHIN + 1.0;
+        assert_eq!(take(&mut taker, later), None, "no input for a while");
+        assert_eq!(taker.sample_every(&status, later), None);
         status.write().unwrap().paused_until = Some(ts + 100.0);
-        assert_eq!(take(ts + 5.0), None, "paused");
+        assert_eq!(take(&mut taker, ts + 5.0), None, "paused");
         status.write().unwrap().paused_until = None;
         set_target(Some(t("kitty", "kitty", Class::Other, None)));
-        assert_eq!(take(ts + 6.0), None, "a terminal");
+        assert_eq!(take(&mut taker, ts + 6.0), None, "a terminal");
         set_target(None);
-        assert_eq!(take(ts + 7.0), None, "nothing in front");
+        assert_eq!(take(&mut taker, ts + 7.0), None, "nothing in front");
         set(&dir, None);
     }
 
@@ -483,14 +758,18 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut many: Vec<String> = vec![" SolveSpace.exe ".into(), "".into(), "Clip Studio".into()];
         many.extend((0..60).map(|i| format!("app{i}")));
-        set(&dir, Some(many));
+        set(&dir, Some(Settings { apps: many, share: vec!["ada/ship".into()] }));
         let apps = apps_on().unwrap();
         assert_eq!(&apps[..2], &["solvespace", "clip-studio"]);
         assert_eq!(apps.len(), MAX_EXTRA);
+        assert_eq!(making_app("solvespace", "SolveSpace").as_deref(), Some("solvespace"));
         *APPS_ON.lock().unwrap() = None;
+        *SHARE.lock().unwrap() = Vec::new();
         init(&dir);
         assert_eq!(apps_on().unwrap().len(), MAX_EXTRA);
+        assert_eq!(shared(), vec!["ada/ship".to_string()]);
         set(&dir, None);
-        assert!(apps_on().is_none() && !settings_file(&dir).exists());
+        assert!(apps_on().is_none() && shared().is_empty() && !settings_file(&dir).exists());
+        assert_eq!(making_app("blender", "Blender"), None, "frames off");
     }
 }

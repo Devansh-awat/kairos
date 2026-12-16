@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::aliases;
-use crate::api::device;
+use crate::api::device::{self, Device};
 use crate::credit;
+use crate::frames;
 use crate::limits::{self, Bucket};
 use crate::live;
 use crate::networks;
@@ -94,6 +95,8 @@ pub fn repo_url(project: &str) -> Option<String> {
 /// The oldest turn a client sends is 14 days back. An upload dated further behind what its device already sent makes
 /// the server work through that much history again, so a device gets to do it only a few times (`Bucket::Rewind`).
 const REWIND_SECS: f64 = 16.0 * 86_400.0;
+/// Devices keep frames 30 days, so an edit never reaches further back than that.
+const FRAME_REACH: f64 = 31.0 * 86_400.0;
 
 /// Checks the token and the rate limit before the body is read.
 pub struct Uploader(pub device::Device);
@@ -152,7 +155,15 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         return Ok((StatusCode::CONFLICT, Json(json!({ "error": "chain_mismatch", "last_hash": head }))).into_response());
     }
     let (lo, hi) = rows.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| (lo.min(r.ts), hi.max(r.ts)));
-    if lo < last_ts.unwrap_or(hi) - REWIND_SECS {
+    // Deleting a frame or putting it in another project changes the credit of the time it covers, which can be weeks back.
+    let from = up
+        .events
+        .iter()
+        .zip(&rows)
+        .filter(|(_, r)| matches!(r.kind.as_str(), "frame_deleted" | "frame_project"))
+        .filter_map(|(v, r)| v.get("at").and_then(Value::as_f64).filter(|a| a.is_finite()).map(|a| a.clamp(r.ts - FRAME_REACH, r.ts)))
+        .fold(lo, f64::min);
+    if from < last_ts.unwrap_or(hi) - REWIND_SECS {
         limits::check(&st, Bucket::Rewind, &dev.id.to_string())?;
     }
 
@@ -192,13 +203,14 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     networks::record(&tx, dev.id, &seen).await?;
     receipts::store(&tx, st.receipt_key.as_ref(), dev.id, &up.events, &seqs, now()).await?;
 
-    let mut seen: HashMap<&str, (f64, f64)> = HashMap::new();
-    for r in &rows {
-        if let Some(p) = r.project.as_deref() {
-            let e = seen.entry(p).or_insert((r.ts, r.ts));
-            e.0 = e.0.min(r.ts);
-            e.1 = e.1.max(r.ts);
-        }
+    let mut seen: HashMap<String, (f64, f64)> = HashMap::new();
+    let moved = up.events.iter().zip(&rows).filter(|(_, r)| r.kind == "frame_project").filter_map(|(v, r)| {
+        Some((v.get("to")?.as_str().and_then(project_id)?, v.get("at").and_then(Value::as_f64).filter(|a| a.is_finite())?.clamp(r.ts - FRAME_REACH, r.ts)))
+    });
+    for (p, ts) in rows.iter().filter_map(|r| Some((r.project.clone()?, r.ts))).chain(moved) {
+        let e = seen.entry(p).or_insert((ts, ts));
+        e.0 = e.0.min(ts);
+        e.1 = e.1.max(ts);
     }
     for (p, (first, last)) in &seen {
         tx.execute(
@@ -250,9 +262,10 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         .await?;
     }
     store_heartbeats(&tx, dev.user_id, &up.events, &rows, limit).await?;
+    store_frames(&tx, &dev, &up.events, &rows).await?;
     phases.mark("side_tables");
 
-    credit::recompute_device(&tx, dev.id, dev.user_id, lo, hi).await?;
+    credit::recompute_device(&tx, dev.id, dev.user_id, from, hi).await?;
     phases.mark("credit");
     let moves: Vec<(String, String, f64)> = up
         .events
@@ -284,6 +297,54 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     live::publish(&st, dev.user_id);
     let receipt = receipts::issue(st.receipt_key.as_ref(), dev.id, now() as i64);
     Ok(([(receipts::HEADER, receipt)], Json(json!({ "accepted": n, "last_hash": new_head }))).into_response())
+}
+
+/// The frames a device kept, and what the person did to them there, for sharing. Credit reads the events themselves.
+async fn store_frames(tx: &impl GenericClient, dev: &Device, events: &[Value], rows: &[Row]) -> Res<()> {
+    let (mut pictures, mut ts, mut apps, mut projects) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let picture = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).filter(|p| frames::is_picture(p)).map(str::to_string);
+    for (v, r) in events.iter().zip(rows).filter(|(_, r)| r.kind == "frame") {
+        let Some(p) = picture(v, "picture") else { continue };
+        pictures.push(p);
+        ts.push(r.ts);
+        apps.push(v.get("app").and_then(Value::as_str).unwrap_or("").chars().filter(|c| !c.is_control()).take(100).collect::<String>());
+        projects.push(r.project.clone());
+    }
+    if !pictures.is_empty() {
+        tx.execute(
+            "INSERT INTO frames (user_id, device_id, picture, ts, app, project)
+             SELECT $1, $2, * FROM UNNEST($3::text[], $4::float8[], $5::text[], $6::text[]) ON CONFLICT DO NOTHING",
+            &[&dev.user_id, &dev.id, &pictures, &ts, &apps, &projects],
+        )
+        .await?;
+    }
+    for (v, r) in events.iter().zip(rows) {
+        match r.kind.as_str() {
+            "frame_deleted" => {
+                let Some(p) = picture(v, "picture") else { continue };
+                tx.execute(
+                    "UPDATE frames SET deleted_at = now() WHERE user_id = $1 AND device_id = $2 AND picture = $3 AND deleted_at IS NULL",
+                    &[&dev.user_id, &dev.id, &p],
+                )
+                .await?;
+            }
+            "frame_project" => {
+                let Some(to) = v.get("to").and_then(Value::as_str).and_then(project_id) else { continue };
+                let list: Vec<String> = v
+                    .get("pictures")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).filter(|p| frames::is_picture(p)).map(str::to_string).collect())
+                    .unwrap_or_default();
+                tx.execute(
+                    "UPDATE frames SET moved_to = $4 WHERE user_id = $1 AND device_id = $2 AND picture = ANY($3)",
+                    &[&dev.user_id, &dev.id, &list, &to],
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 async fn store_heartbeats(tx: &impl GenericClient, user_id: i64, events: &[Value], rows: &[Row], limit: f64) -> Res<()> {

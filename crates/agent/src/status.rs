@@ -36,6 +36,9 @@ pub struct Status {
     pub token_rejected: bool,
     pub update: Option<String>,
     pub signin: Signin,
+    /// The tray offers the frames page while frames are on.
+    #[serde(skip)]
+    pub frames: bool,
 }
 
 pub type Shared = Arc<RwLock<Status>>;

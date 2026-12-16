@@ -34,7 +34,7 @@ const EDIT_CONTEXT: f64 = 3.0 * TURN_MAX_SECS + FILL_SECS;
 /// Stored spans are split to at most this length so range queries can bound start_ts.
 pub const MAX_SPAN: f64 = 6.0 * 3600.0;
 
-pub const PRIORITY: &[&str] = &["typing", "editing", "terminal", "testing", "reading", "bridge", "trip"];
+pub const PRIORITY: &[&str] = &["typing", "editing", "terminal", "testing", "making", "reading", "bridge", "trip"];
 
 pub fn local_day(tz: Tz, t: f64) -> NaiveDate {
     DateTime::from_timestamp(t.floor() as i64, 0).map_or(NaiveDate::MIN, |d| d.with_timezone(&tz).date_naive())

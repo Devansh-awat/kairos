@@ -20,11 +20,11 @@ use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1};
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{ExtImageCopyCaptureManagerV1, Options};
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1};
-use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, KeyButMask};
 
 use super::session::{self, SessionEnv};
 use super::{hyprland, x11};
-use crate::frames::{shrink, Image};
+use crate::frames::{shrink, Image, Spot};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const ENV_FOR: Duration = Duration::from_secs(300);
@@ -58,6 +58,61 @@ pub fn capture(backend: &str, window: u64, pid: u32) -> Result<Option<Image>> {
         }
         x11::NAME => x11_window(&env, window),
         other => bail!("frames don't work with the {other} focus backend yet"),
+    }
+}
+
+/// How often to look where the pointer is while a frame's window is in front: X11 tells whether a button is down, so
+/// often enough to see most clicks; Hyprland only tells where it is.
+pub fn pointer_every(backend: &str) -> Option<Duration> {
+    match backend {
+        hyprland::NAME => Some(Duration::from_secs(1)),
+        x11::NAME => Some(Duration::from_millis(100)),
+        _ => None,
+    }
+}
+
+/// Where the pointer is over the window `window` of process `pid`, None when that window isn't the one in front.
+pub fn pointer(backend: &str, window: u64, pid: u32) -> Option<Spot> {
+    let env = env().ok()?;
+    match backend {
+        hyprland::NAME => {
+            let dir = env.hyprland_dir()?;
+            let (fg, at, size) = hyprland::placed(&dir)?;
+            if fg.pid != pid || fg.window != window {
+                return None;
+            }
+            let (x, y) = hyprland::cursor(&dir)?;
+            Some(Spot { x: x - at.0, y: y - at.1, w: size.0, h: size.1, down: None })
+        }
+        x11::NAME => x11_pointer(&env, window),
+        _ => None,
+    }
+}
+
+fn x11_pointer(env: &SessionEnv, window: u64) -> Option<Spot> {
+    // One connection for the samples, made again when the display changes or a request fails.
+    static CONN: Mutex<Option<(SessionEnv, x11::X11)>> = Mutex::new(None);
+    let mut held = CONN.lock().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref().is_none_or(|(e, _)| e != env) {
+        *held = Some((env.clone(), x11::connect(env).ok()?));
+    }
+    let x = &held.as_ref()?.1;
+    let win = u32::try_from(window).ok()?;
+    let spot = (|| {
+        if x.active_window() != Some(win) {
+            return Ok(None);
+        }
+        let geo = x.conn.get_geometry(win)?.reply()?;
+        let p = x.conn.query_pointer(win)?.reply()?;
+        let buttons = u16::from(p.mask) & (u16::from(KeyButMask::BUTTON1) | u16::from(KeyButMask::BUTTON2) | u16::from(KeyButMask::BUTTON3));
+        anyhow::Ok(Some(Spot { x: f64::from(p.win_x), y: f64::from(p.win_y), w: f64::from(geo.width), h: f64::from(geo.height), down: Some(buttons != 0) }))
+    })();
+    match spot {
+        Ok(s) => s,
+        Err(_) => {
+            *held = None;
+            None
+        }
     }
 }
 

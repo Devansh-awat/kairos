@@ -27,7 +27,7 @@ const HEARTBEAT_TIMEOUT: f64 = 120.0;
 const MAX_TIME: f64 = 253_402_300_799.0;
 const DAY: f64 = 86_400.0;
 // The order credit uses when it carves overlapping devices, so per-class seconds add up to the total.
-const CLASS_ORDER: &[&str] = &["typing", "editing", "terminal", "testing", "reading", "bridge", "trip"];
+const CLASS_ORDER: &[&str] = &["typing", "editing", "terminal", "testing", "making", "reading", "bridge", "trip"];
 
 pub fn router() -> Router<St> {
     Router::new()
@@ -285,11 +285,13 @@ pub fn category(class: &str) -> &'static str {
         "typing" | "reading" | "bridge" | "trip" => "ai coding",
         "terminal" | "editing" => "coding",
         "testing" => "running tests",
+        "making" => "designing",
         _ => "coding",
     }
 }
 
-// `researching` stays for Hackatime clients that filter by it, though no class maps to it.
+// `researching` stays for Hackatime clients that filter by it, though no class maps to it. `designing` (making time)
+// only shows for people who have some.
 const CATEGORIES: &[&str] = &["ai coding", "coding", "running tests", "researching"];
 
 /// Ruby's `Time.zone.parse` for UTC, limited to ISO 8601 dates and times (offsets and `Z` honoured).
@@ -1226,7 +1228,7 @@ mod tests {
 
     #[test]
     fn classes_map_to_categories() {
-        for (c, cat) in [("typing", "ai coding"), ("reading", "ai coding"), ("editing", "coding"), ("terminal", "coding"), ("testing", "running tests"), ("bridge", "ai coding"), ("trip", "ai coding")] {
+        for (c, cat) in [("typing", "ai coding"), ("reading", "ai coding"), ("editing", "coding"), ("terminal", "coding"), ("testing", "running tests"), ("making", "designing"), ("bridge", "ai coding"), ("trip", "ai coding")] {
             assert_eq!(category(c), cat);
         }
     }

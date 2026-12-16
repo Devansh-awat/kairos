@@ -198,7 +198,7 @@ api_key = {{ k }}</pre>
     {% if let Some(f) = frames %}
     <div class="card px" id="frames">
       <h3>Frames</h3>
-      <p class="muted">Every 30 seconds while you work in Blender, Krita, KiCad or another app you make things in, Kairos keeps a small picture of that app's window on your device. Never your whole screen, a browser, an editor or a chat. Only a fingerprint of each picture leaves your device. Linux only for now.</p>
+      <p class="muted">Every 30 seconds while you work in Blender, Krita, KiCad or another app you make things in, Kairos keeps a small picture of that app's window on your device. Never your whole screen, a browser, an editor or a chat. Only a fingerprint of each picture leaves your device, unless you share its project. Linux and Windows for now.</p>
       {% if f.on %}
         <form class="form" method="post" action="/settings/frames">
           <input type="hidden" name="csrf" value="{{ base.csrf }}">
@@ -207,6 +207,26 @@ api_key = {{ k }}</pre>
           <p class="muted small">The program's name, like <code>solvespace</code>. Up to {{ frames_max }}. Built in: Blender, Krita, Aseprite, Inkscape, GIMP, KiCad, FreeCAD, OpenSCAD and a few more, plus your own program while you test it.</p>
           <button class="btn light px">Save apps</button>
         </form>
+        {% if frames_storage && !f.projects.is_empty() %}
+          <h4>Share with programs you join</h4>
+          <p class="muted small">A shared project's frames from the last 4 weeks are uploaded, so reviewers can see how you made it. Stop sharing and the uploaded copies are deleted.</p>
+          <ul class="list">
+            {% for (p, n) in f.projects %}
+              <li>
+                <span class="n">{{ p }} <span class="muted small">{{ n }} frame{% if *n != 1 %}s{% endif %}</span></span>
+                <form method="post" action="/settings/frames">
+                  <input type="hidden" name="csrf" value="{{ base.csrf }}">
+                  <input type="hidden" name="project" value="{{ p }}">
+                  {% if f.share.contains(p) %}
+                    <input type="hidden" name="share" value="0"><button class="btn light px">Stop sharing</button>
+                  {% else %}
+                    <input type="hidden" name="share" value="1"><button class="btn light px">Share</button>
+                  {% endif %}
+                </form>
+              </li>
+            {% endfor %}
+          </ul>
+        {% endif %}
         <form class="inline" method="post" action="/settings/frames">
           <input type="hidden" name="csrf" value="{{ base.csrf }}">
           <input type="hidden" name="on" value="0">

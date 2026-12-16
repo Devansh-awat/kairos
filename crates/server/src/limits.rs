@@ -25,6 +25,7 @@ pub enum Bucket {
     Program,
     Export,
     Rewind,
+    Frames,
 }
 
 impl Bucket {
@@ -41,6 +42,7 @@ impl Bucket {
             Bucket::Program => (0.05, 400.0),
             Bucket::Export => (600.0, 3.0),
             Bucket::Rewind => (6.0 * 3600.0, 3.0),
+            Bucket::Frames => (1.0, 200.0),
         }
     }
 }

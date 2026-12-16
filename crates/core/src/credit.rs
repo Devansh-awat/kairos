@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -48,6 +48,8 @@ pub const BRIDGE_WAIT_SECS: f64 = 30.0;
 pub const TYPED_HERE_SECS: f64 = 5.0;
 /// credit_v10 reads one reply for at most this long: a 4,100-word reply at READ_WPM plus THINK_SECS.
 pub const READ_MAX_SECS: f64 = 1200.0;
+/// kairosd takes a frame every this many seconds, so one covers at most this much before it.
+pub const FRAME_SECS: f64 = 30.0;
 /// credit_v11 labels an agent event that names no project with the one its session's edits prove: when the turn's own
 /// edits don't, the session's edits this long before or after the turn's prompt. At most TURN_MAX_SECS.
 pub const FILL_SECS: f64 = 4.0 * 3600.0;
@@ -64,6 +66,7 @@ pub enum CreditClass {
     Docs,
     Bridge,
     Trip,
+    Making,
 }
 
 impl CreditClass {
@@ -78,13 +81,14 @@ impl CreditClass {
             CreditClass::Docs => "docs",
             CreditClass::Bridge => "bridge",
             CreditClass::Trip => "trip",
+            CreditClass::Making => "making",
         }
     }
 }
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 14;
+pub const REVISION: i32 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -101,10 +105,11 @@ pub enum Rule {
     V12,
     V13,
     V14,
+    V15,
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V14;
+    pub const CURRENT: Rule = Rule::V15;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -121,6 +126,7 @@ impl Rule {
             Rule::V12 => "credit_v12",
             Rule::V13 => "credit_v13",
             Rule::V14 => "credit_v14",
+            Rule::V15 => "credit_v15",
         }
     }
 
@@ -139,6 +145,7 @@ impl Rule {
             "v12" => Some(Rule::V12),
             "v13" => Some(Rule::V13),
             "v14" => Some(Rule::V14),
+            "v15" => Some(Rule::V15),
             _ => None,
         }
     }
@@ -158,6 +165,7 @@ impl Rule {
             Rule::V12 => credit_v12(events),
             Rule::V13 => credit_v13(events),
             Rule::V14 => credit_v14(events),
+            Rule::V15 => credit_v15(events),
         }
     }
 }
@@ -279,7 +287,7 @@ pub fn credit_v6(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v6_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, false, false, false, false, false, false, false, false)
+    credit_with(events, params, false, false, false, false, false, false, false, false, false)
 }
 
 /// credit_v6 made causal, so credit at a time depends only on events shortly after it and a bounded time before: a turn
@@ -291,7 +299,7 @@ pub fn credit_v7(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v7_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, false, false, false, false, false, false, false)
+    credit_with(events, params, true, false, false, false, false, false, false, false, false)
 }
 
 /// credit_v7 with what proves the person edited by hand while an agent runs taken from their editor: a file it saved (the
@@ -306,7 +314,7 @@ pub fn credit_v8(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v8_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, false, false, false, false, false, false)
+    credit_with(events, params, true, true, false, false, false, false, false, false, false)
 }
 
 /// credit_v8 where an agent app window that shows many projects fits the prompts typed in it: one whose log says the person
@@ -317,7 +325,7 @@ pub fn credit_v9(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v9_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, false, false, false, false, false)
+    credit_with(events, params, true, true, true, false, false, false, false, false, false)
 }
 
 /// credit_v9 where watching the agent work earns nothing in a terminal or test window either: while a turn runs in the
@@ -328,7 +336,7 @@ pub fn credit_v10(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v10_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, false, false, false, false)
+    credit_with(events, params, true, true, true, true, false, false, false, false, false)
 }
 
 /// credit_v10 with the typing, answering and reading of an agent event that names no project labeled with the one its
@@ -340,7 +348,7 @@ pub fn credit_v11(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, false, false, false)
+    credit_with(events, params, true, true, true, true, true, false, false, false, false)
 }
 
 /// credit_v11 where an agent turn that names no project runs in every project, so an agent started outside the folder it
@@ -351,7 +359,7 @@ pub fn credit_v12(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v12_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, false, false)
+    credit_with(events, params, true, true, true, true, true, true, false, false, false)
 }
 
 /// credit_v12 where a prompt's typing window ends when the person sent it, not when the harness wrote it, for a harness whose
@@ -362,7 +370,7 @@ pub fn credit_v13(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v13_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true, false)
+    credit_with(events, params, true, true, true, true, true, true, true, false, false)
 }
 
 /// credit_v13 where a reply gets THINK_SECS only when the person's prompt came before it: a reply that follows another of its
@@ -373,10 +381,22 @@ pub fn credit_v14(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v14_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true, true)
+    credit_with(events, params, true, true, true, true, true, true, true, true, false)
 }
 
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool) -> Vec<Credit> {
+/// credit_v14 plus making time: the seconds a frame covers while the person was present, from when its window came to
+/// front (at most FRAME_SECS before it) to the frame. Only frames whose picture was kept and not deleted, in the project
+/// the person put them in, else their own. A making window in a project is one of its windows for bridging.
+pub fn credit_v15(events: &[Event]) -> Vec<Credit> {
+    credit_v15_with(events, &V6Params::default())
+}
+
+pub fn credit_v15_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
+    credit_with(events, params, true, true, true, true, true, true, true, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool, v15: bool) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
@@ -401,14 +421,15 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
     let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
     let testing = waited(of(CreditClass::Testing), &turns, &input, v10, in_project);
+    let making = if v15 { waited(making_credits(&ev, &presence), &turns, &input, v10, in_project) } else { Vec::new() };
     let pauses = pause_windows(&ev, v7);
     // The same seconds as `credited`: which credit owns a second never depends on its project.
     let labeled = filled.then(|| {
-        without(resolve(vec![typing_l, answers_l, editing.clone(), terminal.clone(), testing.clone(), reading_l]), &pauses)
+        without(resolve(vec![typing_l, answers_l, editing.clone(), terminal.clone(), testing.clone(), making.clone(), reading_l]), &pauses)
     });
-    let credited = without(resolve(vec![typing, answers, editing, terminal, testing, reading]), &pauses);
+    let credited = without(resolve(vec![typing, answers, editing, terminal, testing, making, reading]), &pauses);
     let out = if v8 {
-        bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs, v12)
+        bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs, v12, v15)
     } else {
         credited
     };
@@ -603,6 +624,7 @@ fn bridged(
     evidence: &[(f64, Option<&str>)],
     reach: f64,
     v12: bool,
+    v15: bool,
 ) -> Vec<Credit> {
     let mut by_project: BTreeMap<&str, Vec<Interval>> = BTreeMap::new();
     for c in &credited {
@@ -614,7 +636,7 @@ fn bridged(
     let mut spans_editor: HashMap<&str, Vec<Interval>> = HashMap::new();
     for s in spans {
         if let Some(p) = s.project {
-            if is_work(s.class) {
+            if is_work(s.class) || (v15 && s.class == Class::Making) {
                 spans_work.entry(p).or_default().push((s.start, s.end));
             }
             if s.class == Class::Editor {
@@ -1463,6 +1485,8 @@ pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
                 | Kind::Blocked { .. }
                 | Kind::Exclusions { .. }
                 | Kind::Frame { .. }
+                | Kind::FrameDeleted { .. }
+                | Kind::FrameProject { .. }
         )
     };
     let times: Vec<f64> = ev.iter().filter(|e| !about_the_device(&e.kind)).map(|e| e.ts).collect();
@@ -1555,6 +1579,35 @@ fn presents(ev: &[&Event]) -> Vec<(f64, f64, Option<u64>)> {
         let lo = (p.ts - PRESENT_SECS).max(last_idle.unwrap_or(f64::MIN));
         if p.ts > lo {
             out.push((lo, p.ts, input.as_deref().and_then(|h| u64::from_str_radix(h, 16).ok())));
+        }
+    }
+    out
+}
+
+/// credit_v15's making time (see credit_v15).
+fn making_credits(ev: &[&Event], presence: &[Interval]) -> Vec<Credit> {
+    let mut deleted: HashSet<&str> = HashSet::new();
+    let mut put: HashMap<&str, &str> = HashMap::new();
+    for e in ev {
+        match &e.kind {
+            Kind::FrameDeleted { picture, .. } => {
+                deleted.insert(picture);
+            }
+            Kind::FrameProject { pictures, to, .. } => put.extend(pictures.iter().map(|h| (h.as_str(), to.as_str()))),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for e in ev {
+        let Kind::Frame { picture: Some(picture), front: Some(front), change, .. } = &e.kind else { continue };
+        if *change == Some(0.0) || deleted.contains(picture.as_str()) || !front.is_finite() {
+            continue;
+        }
+        let project = put.get(picture.as_str()).copied().or(e.project.as_deref());
+        for (start, end) in within(presence, e.ts - front.clamp(0.0, FRAME_SECS), e.ts) {
+            if end > start {
+                out.push(Credit { start, end, project: project.map(str::to_string), class: CreditClass::Making });
+            }
         }
     }
     out

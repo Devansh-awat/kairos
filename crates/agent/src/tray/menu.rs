@@ -6,6 +6,7 @@ use crate::status::{Signin, Status};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     OpenDashboard,
+    OpenFrames,
     SignIn,
     Pause(Pause),
     Resume,
@@ -16,6 +17,7 @@ impl Action {
     pub fn id(self) -> &'static str {
         match self {
             Action::OpenDashboard => "dashboard",
+            Action::OpenFrames => "frames",
             Action::SignIn => "signin",
             Action::Pause(Pause::HalfHour) => "pause-30m",
             Action::Pause(Pause::Hour) => "pause-1h",
@@ -27,6 +29,7 @@ impl Action {
     pub fn from_id(id: &str) -> Option<Action> {
         Some(match id {
             "dashboard" => Action::OpenDashboard,
+            "frames" => Action::OpenFrames,
             "signin" => Action::SignIn,
             "pause-30m" => Action::Pause(Pause::HalfHour),
             "pause-1h" => Action::Pause(Pause::Hour),
@@ -64,6 +67,9 @@ fn model_in<Tz: TimeZone>(s: &Status, now: f64, tz: &Tz) -> Vec<Item> {
         Item::Separator,
         Item::Entry(Action::OpenDashboard, "Open dashboard".into()),
     ];
+    if s.frames {
+        items.push(Item::Entry(Action::OpenFrames, "Your frames".into()));
+    }
     if s.username.is_none() || s.token_rejected {
         items.push(Item::Entry(Action::SignIn, "Sign in…".into()));
     }
@@ -175,6 +181,14 @@ mod tests {
         );
         assert!(matches!(items[0], Item::Label(_)));
         assert!(matches!(items[1], Item::Label(_)));
+    }
+
+    #[test]
+    fn frames_on_offers_the_frames_page() {
+        assert!(!has(&model(&signed_in()), Action::OpenFrames));
+        let items = model(&Status { frames: true, ..signed_in() });
+        assert_eq!(labels(&items)[2..4], ["Open dashboard", "Your frames"]);
+        assert_eq!(Action::from_id(Action::OpenFrames.id()), Some(Action::OpenFrames));
     }
 
     #[test]

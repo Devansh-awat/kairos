@@ -22,6 +22,7 @@ pub mod limits;
 pub mod live;
 pub mod networks;
 pub mod prices;
+pub mod r2;
 pub mod programs;
 pub mod receipts;
 pub mod security;
@@ -60,6 +61,8 @@ pub struct App {
     pub receipt_key: Option<[u8; 32]>,
     /// Seals Hackatime tokens. Without it nothing is sent to Hackatime.
     pub hackatime_key: Option<[u8; 32]>,
+    /// Where shared frames are stored. Kept out of Config so its secret never shows in a debug print.
+    pub r2: Option<r2::R2>,
 }
 
 pub type St = Arc<App>;
@@ -102,6 +105,7 @@ impl App {
             ip_key,
             receipt_key,
             hackatime_key,
+            r2: r2::R2::from_env(),
         }))
     }
 }
@@ -179,6 +183,8 @@ pub fn router(st: St) -> Router {
         .route("/api/v1/tokens", get(tokens::state).post(tokens::upload).layer(DefaultBodyLimit::max(KB * KB)))
         .route("/api/v1/labels", get(labels::state).post(labels::upload).layer(DefaultBodyLimit::max(KB * KB)))
         .route("/api/v1/frames", get(frames::state))
+        .route("/api/v1/frames/gone", post(frames::gone))
+        .route("/api/v1/frames/{picture}", post(frames::store).layer(DefaultBodyLimit::max(frames::MAX_PICTURE)))
         .route("/api/v1/users/{username}/spans", get(api::stats::spans))
         .route("/api/hackatime/v1/users/current/heartbeats", post(wakatime::one))
         .route("/api/hackatime/v1/users/current/heartbeats.bulk", post(wakatime::bulk))

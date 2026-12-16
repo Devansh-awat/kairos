@@ -1,6 +1,6 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
@@ -725,10 +725,79 @@ fn pinned_v14_events() -> Vec<Event> {
 }
 
 #[test]
-fn stored_credit_is_pinned_to_the_revision() {
+fn credit_v14_stays_what_revision_14_stored() {
     let events = pinned_v14_events();
+    let out = format!("{:?}{:?}", Rule::V14.apply(&events), agent_turns(&events));
+    assert_eq!(blake3::hash(out.as_bytes()).to_hex().to_string(), "2767d66b06e84711a187d0126f023de205e370f45865e1b34c990357abcbbc04", "{out}");
+}
+
+// pinned_v14_events plus what only v15 reads: frames of a making app, one deleted and one put in another project.
+fn pinned_v15_events() -> Vec<Event> {
+    let mut events = pinned_v14_events();
+    events.push(focus(12000.0, Class::Making, Some("o/art")));
+    events.extend((1..=6).map(|m| present(12000.0 + 30.0 * f64::from(m))));
+    events.extend((1..=5).map(|m| frame(12000.0 + 30.0 * f64::from(m), Some("o/art"), &format!("p{m}"), Some(30.0), Some(0.1))));
+    events.push(ev(12400.0, None, Kind::FrameDeleted { picture: "p2".into(), at: 12060.0 }));
+    events.push(ev(12410.0, None, Kind::FrameProject { pictures: vec!["p4".into()], at: 12120.0, to: "o/other".into() }));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+#[test]
+fn stored_credit_is_pinned_to_the_revision() {
+    let events = pinned_v15_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (14, "2767d66b06e84711a187d0126f023de205e370f45865e1b34c990357abcbbc04".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (15, "959e2842edb330def0f18afc10fd08ca30c18e72cb77896705cc38be86cae721".to_string()), "{out}");
+}
+
+fn frame(ts: f64, project: Option<&str>, picture: &str, front: Option<f64>, change: Option<f64>) -> Event {
+    ev(ts, project, Kind::Frame { app: "krita".into(), change, picture: Some(picture.into()), front, pointer: None })
+}
+
+// Krita in front in o/art from 0 with input all along.
+fn making(frames: &[Event]) -> Vec<Event> {
+    let mut events = vec![focus(0.0, Class::Making, Some("o/art"))];
+    events.extend((1..=10).map(|m| present(30.0 * f64::from(m))));
+    events.extend(frames.iter().cloned());
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+#[test]
+fn v15_a_kept_frame_earns_the_making_time_it_covers() {
+    let events = making(&[frame(30.0, Some("o/art"), "a", Some(30.0), None), frame(60.0, Some("o/art"), "b", Some(30.0), Some(0.2)), frame(90.0, Some("o/art"), "c", Some(30.0), Some(0.0))]);
+    let new = credit_v15(&events);
+    assert_eq!(secs_by(&new, CreditClass::Making, Some("o/art")), 60.0, "the frame where nothing changed earns nothing");
+    assert_eq!(total_credit_secs(&credit_v14(&events)), 0.0, "v14 gives a making app nothing");
+    assert_eq!((Rule::parse("v15"), Rule::V15.name(), REVISION), (Some(Rule::V15), "credit_v15", 15));
+    assert_eq!(Rule::V15.apply(&events), new);
+    assert_eq!(CreditClass::Making.as_str(), "making");
+}
+
+#[test]
+fn v15_frames_without_a_picture_a_front_or_the_person_earn_nothing() {
+    let none = making(&[
+        ev(30.0, Some("o/art"), Kind::Frame { app: "krita".into(), change: Some(0.2), picture: None, front: Some(30.0), pointer: None }),
+        frame(60.0, Some("o/art"), "b", None, Some(0.2)),
+        frame(90.0, Some("o/art"), "c", Some(f64::NAN), Some(0.2)),
+    ]);
+    assert_eq!(total_credit_secs(&credit_v15(&none)), 0.0);
+    let away = vec![focus(0.0, Class::Making, Some("o/art")), frame(30.0, Some("o/art"), "a", Some(30.0), Some(0.2))];
+    assert_eq!(total_credit_secs(&credit_v15(&away)), 0.0, "no input, no time");
+    let long = making(&[frame(300.0, Some("o/art"), "a", Some(500.0), Some(0.2))]);
+    assert_eq!(secs_by(&credit_v15(&long), CreditClass::Making, Some("o/art")), 30.0, "a frame covers 30 seconds at most");
+}
+
+#[test]
+fn v15_deleting_a_frame_takes_its_time_and_putting_it_in_a_project_moves_it() {
+    let frames = [frame(30.0, Some("o/art"), "a", Some(30.0), Some(0.2)), frame(60.0, Some("o/art"), "b", Some(30.0), Some(0.2))];
+    let mut events = making(&frames);
+    events.push(ev(400.0, None, Kind::FrameDeleted { picture: "a".into(), at: 30.0 }));
+    events.push(ev(410.0, None, Kind::FrameProject { pictures: vec!["b".into()], at: 60.0, to: "o/other".into() }));
+    let c = credit_v15(&events);
+    assert_eq!(secs_by(&c, CreditClass::Making, Some("o/art")), 0.0);
+    assert_eq!(secs_by(&c, CreditClass::Making, Some("o/other")), 30.0);
+    assert_eq!(total_credit_secs(&c), 30.0);
 }
 
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
@@ -754,7 +823,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V14);
+    assert_eq!(Rule::CURRENT, Rule::V15);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));

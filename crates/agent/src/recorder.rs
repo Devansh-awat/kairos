@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
 use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS};
-use kairos_core::event::{input_bits, load_events_with, log_files, Event, Kind, INPUT_WINDOW_SECS};
+use kairos_core::event::{input_bits, load_events_with, log_files, Class, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
 
 use crate::diag::diag;
@@ -260,7 +260,8 @@ impl Recorder {
 
     fn focus(&mut self, e: Event) {
         let Kind::Focus { class, .. } = &e.kind else { return self.write(e) };
-        if is_work(*class) {
+        // A making app is only Making while the person has frames on.
+        if is_work(*class) || *class == Class::Making {
             // A new session's first present must not carry input from before it.
             if !self.in_session(e.ts) {
                 self.start_presence();
@@ -341,6 +342,8 @@ impl Recorder {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
+            // What the person does on the frames page still counts while paused.
+            Msg::Event(e) if matches!(e.kind, Kind::FrameDeleted { .. } | Kind::FrameProject { .. }) => self.write(e),
             Msg::Event(e) | Msg::Hook(e) if self.paused() => {
                 if matches!(e.kind, Kind::Focus { .. }) {
                     self.held_focus = Some(e);

@@ -1,35 +1,85 @@
 //! A picture of the window in front, for frames, through PrintWindow: the window draws itself into our bitmap, so no
 //! capture session starts and Windows shows no border around it. PW_RENDERFULLCONTENT takes what DirectComposition and
-//! GPU windows draw too (Windows 8.1 and later), PW_CLIENTONLY leaves out the title bar.
+//! GPU windows draw too (Krita's canvas, WinUI apps), PW_CLIENTONLY leaves out the title bar.
 
 use std::ptr::null_mut;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PW_RENDERFULLCONTENT};
+use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PW_RENDERFULLCONTENT};
 
-use crate::frames::{shrink, Image};
+use crate::frames::{shrink, Image, Spot};
 
 const MAX_SIDE: i32 = 16384;
 
+/// kairosd isn't DPI aware, so on a scaled display Windows would give it the window's size scaled down while
+/// PrintWindow draws at full size, and the picture would lose its right and bottom. This makes the thread see real
+/// pixels until dropped.
+struct Aware(DPI_AWARENESS_CONTEXT);
+
+impl Aware {
+    fn new() -> Aware {
+        // SAFETY: only changes how this thread's Win32 calls scale sizes; the old setting comes back on drop.
+        Aware(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for Aware {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: puts back what `new` replaced.
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
+
+/// `window` of `pid` when it is the window in front and not minimized.
+unsafe fn in_front(window: u64, pid: u32) -> Option<HWND> {
+    let hwnd = window as usize as HWND;
+    if hwnd.is_null() || GetForegroundWindow() != hwnd || IsIconic(hwnd) != 0 {
+        return None;
+    }
+    let mut owner = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut owner);
+    (owner == pid).then_some(hwnd)
+}
+
+/// Often enough to see most clicks.
+pub fn pointer_every(_backend: &str) -> Option<Duration> {
+    Some(Duration::from_millis(100))
+}
+
+/// Where the pointer is over the window `window` of process `pid`, None when that window isn't the one in front. A
+/// button counts as down when it is, or went down since the last look.
+pub fn pointer(_backend: &str, window: u64, pid: u32) -> Option<Spot> {
+    let _aware = Aware::new();
+    // SAFETY: plain Win32 calls on a window handle, which Windows checks.
+    unsafe {
+        let hwnd = in_front(window, pid)?;
+        let mut r: RECT = std::mem::zeroed();
+        let mut p: POINT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut r) == 0 || GetCursorPos(&mut p) == 0 || ScreenToClient(hwnd, &mut p) == 0 {
+            return None;
+        }
+        let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(|k| GetAsyncKeyState(i32::from(k)) as u16 & 0x8001 != 0);
+        Some(Spot { x: f64::from(p.x), y: f64::from(p.y), w: f64::from(r.right - r.left), h: f64::from(r.bottom - r.top), down: Some(down) })
+    }
+}
+
 /// The window `window` of process `pid` if it is still the one in front, None when another one is.
 pub fn capture(_backend: &str, window: u64, pid: u32) -> Result<Option<Image>> {
-    let hwnd = window as usize as windows_sys::Win32::Foundation::HWND;
+    let _aware = Aware::new();
     // SAFETY: plain Win32 calls on a window handle, which Windows checks; every GDI object made here is freed below.
     unsafe {
-        if hwnd.is_null() || GetForegroundWindow() != hwnd || IsIconic(hwnd) != 0 {
-            return Ok(None);
-        }
-        let mut owner = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut owner);
-        if owner != pid {
-            return Ok(None);
-        }
+        let Some(hwnd) = in_front(window, pid) else { return Ok(None) };
         let mut r: RECT = std::mem::zeroed();
         if GetClientRect(hwnd, &mut r) == 0 {
             return Ok(None);

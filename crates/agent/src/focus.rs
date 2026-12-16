@@ -8,7 +8,7 @@ use kairos_core::event::{App, Class, Event, Kind, Testing};
 use crate::browser::BrowserState;
 use crate::classify::{agent_app, is_opencode_desktop, runs_children};
 use crate::exclusions::Excluded;
-use crate::frames::{self, Target};
+use crate::frames::{self, Place, Target};
 use crate::platform::{self, Foreground};
 use crate::watch::Watch;
 use crate::{now, Msg};
@@ -44,7 +44,20 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 (Class::Other, None, None, None)
             }
             Some(fg) => {
-                let c = platform::classify(fg, &excluded.current());
+                let ex = excluded.current();
+                let mut c = platform::classify(fg, &ex);
+                // While frames are on, a making app is a window of its own class, in the project of the file its title
+                // names. A file in an excluded folder leaves it Other, so no frames are taken of it.
+                if c.class == Class::Other && frames::making_app(&c.app, &fg.wclass).is_some() {
+                    match frames::of_title(&fg.title, &ex) {
+                        Place::Excluded => {}
+                        Place::Project(p) => (c.class, c.project) = (Class::Making, Some(p)),
+                        Place::Unknown => c.class = Class::Making,
+                    }
+                }
+                if let Some(p) = &c.project {
+                    frames::note_root(&p.root, &p.id);
+                }
                 frames::set_target(Some(Target {
                     window: fg.window,
                     pid: fg.pid,
@@ -52,6 +65,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     wclass: fg.wclass.clone(),
                     class: c.class,
                     project: c.project.as_ref().map(|p| p.id.clone()),
+                    since: now(),
                 }));
                 if runs_children(&c.app, &fg.wclass) || is_opencode_desktop(&c.app, &fg.wclass) {
                     recheck = RECHECK_HOST;

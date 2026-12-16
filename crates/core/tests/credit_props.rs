@@ -783,8 +783,9 @@ fn testing_labels_exclusion_counts_and_frames_do_not_change_credit() {
                 }
                 more.push(Event::new(rng.range(lo, hi), None, Kind::Exclusions { count: rng.below(4) as u32 }));
                 let project = sorted.get(rng.below(sorted.len().max(1))).and_then(|e| e.project.clone());
-                let hash = (rng.below(2) == 0).then(|| "ab".repeat(32));
-                more.push(Event::new(rng.range(lo, hi), project, Kind::Frame { app: "blender".into(), change: Some(0.5), hash }));
+                // A frame earns making time only with `front`, so these change nothing.
+                let picture = (rng.below(2) == 0).then(|| "ab".repeat(32));
+                more.push(Event::new(rng.range(lo, hi), project, Kind::Frame { app: "blender".into(), change: Some(0.5), picture, front: None, pointer: None }));
             }
             more.sort_by(|a, b| a.ts.total_cmp(&b.ts));
             if base != run(&more)? {

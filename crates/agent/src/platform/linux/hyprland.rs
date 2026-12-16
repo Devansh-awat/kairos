@@ -20,6 +20,8 @@ struct Window {
     title: Option<String>,
     #[serde(rename = "stableId")]
     stable_id: Option<String>,
+    at: Option<(f64, f64)>,
+    size: Option<(f64, f64)>,
 }
 
 fn parse_window(json: &[u8]) -> Option<Foreground> {
@@ -29,12 +31,35 @@ fn parse_window(json: &[u8]) -> Option<Foreground> {
     Some(Foreground { pid, wclass: w.class.unwrap_or_default(), title: w.title.unwrap_or_default(), sessions: Vec::new(), window })
 }
 
-fn active_reply(dir: &std::path::Path) -> Option<Vec<u8>> {
+fn ask(dir: &std::path::Path, what: &[u8]) -> Option<Vec<u8>> {
     let mut stream = UnixStream::connect(dir.join(".socket.sock")).ok()?;
-    stream.write_all(b"j/activewindow").ok()?;
+    stream.write_all(what).ok()?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).ok()?;
     Some(reply)
+}
+
+fn active_reply(dir: &std::path::Path) -> Option<Vec<u8>> {
+    ask(dir, b"j/activewindow")
+}
+
+/// The window in front with where it is on the screen and its size, in layout coordinates.
+pub fn placed(dir: &std::path::Path) -> Option<(Foreground, (f64, f64), (f64, f64))> {
+    let reply = active_reply(dir)?;
+    let fg = parse_window(&reply)?;
+    let w: Window = serde_json::from_slice(&reply).ok()?;
+    Some((fg, w.at?, w.size?))
+}
+
+/// Where the pointer is, in layout coordinates.
+pub fn cursor(dir: &std::path::Path) -> Option<(f64, f64)> {
+    #[derive(Deserialize)]
+    struct At {
+        x: f64,
+        y: f64,
+    }
+    let at: At = serde_json::from_slice(&ask(dir, b"j/cursorpos")?).ok()?;
+    Some((at.x, at.y))
 }
 
 fn active_window(dir: &std::path::Path) -> Option<Foreground> {
@@ -89,6 +114,13 @@ mod tests {
     fn parses_the_active_window() {
         let fg = parse_window(br#"{"address":"0x1","class":"kitty","title":"~","pid":4242}"#).unwrap();
         assert_eq!(fg, Foreground { pid: 4242, wclass: "kitty".into(), title: "~".into(), sessions: vec![], window: 1 });
+    }
+
+    #[test]
+    fn the_window_in_front_has_its_place_and_size() {
+        let json = br#"{"address":"0x55d1","pid":42,"class":"blender","title":"x","at":[30,60],"size":[1200,800]}"#;
+        let w: Window = serde_json::from_slice(json).unwrap();
+        assert_eq!((w.at, w.size), (Some((30.0, 60.0)), Some((1200.0, 800.0))));
     }
 
     #[test]

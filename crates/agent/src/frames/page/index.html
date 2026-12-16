@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Your frames · Kairos</title>
+<link rel="stylesheet" href="page.css">
+<script src="page.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <span class="mark">Kairos</span>
+  <h1>Your frames</h1>
+  <p class="lede">Pictures of the apps you make things in. They stay on this device unless you share the project.</p>
+  <nav id="days" aria-label="Days"></nav>
+</header>
+<main>
+  <section id="tools" class="tools" hidden>
+    <span id="picked"></span>
+    <input id="project" list="projects" placeholder="Project" autocomplete="off" maxlength="200">
+    <datalist id="projects"></datalist>
+    <button id="put" type="button">Put in project</button>
+    <button id="clear" type="button" class="quiet">Clear</button>
+  </section>
+  <div id="frames" class="frames"></div>
+  <p id="empty" class="empty" hidden>No frames yet.</p>
+</main>
+<dialog id="viewer">
+  <div class="shot">
+    <img id="big" alt="">
+    <canvas id="heat"></canvas>
+  </div>
+  <p id="facts" class="facts"></p>
+  <div class="actions">
+    <label><input id="showheat" type="checkbox"> Show where the pointer went</label>
+    <button id="delete" type="button" class="danger">Delete picture</button>
+    <button id="close" type="button" class="quiet">Close</button>
+  </div>
+</dialog>
+</body>
+</html>

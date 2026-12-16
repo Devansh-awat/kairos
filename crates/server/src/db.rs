@@ -29,6 +29,7 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[
     (22, "hackatime_fractions", include_str!("../migrations/0022_hackatime_fractions.sql")),
     (23, "perf_indexes", include_str!("../migrations/0023_perf_indexes.sql")),
     (24, "frames", include_str!("../migrations/0024_frames.sql")),
+    (25, "frame_share", include_str!("../migrations/0025_frame_share.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x6b61_6972_6f73;
 

@@ -89,6 +89,7 @@ struct SettingsPage {
     labels_on: bool,
     frames: Option<frames::Settings>,
     frames_max: usize,
+    frames_storage: bool,
     ranges: &'static [(&'static str, &'static str, u64, &'static str)],
 }
 
@@ -103,9 +104,11 @@ const NOTICES: &[(&str, &str)] = &[
     ("tokens_deleted", "Token stats are off, and the ones Kairos had are deleted."),
     ("labels_on", "Prompt labels are on. Your devices start labeling new prompts within a few minutes."),
     ("labels_off", "Prompt labels are off."),
-    ("frames_on", "Frames are on. Your Linux devices start keeping them within a few minutes."),
+    ("frames_on", "Frames are on. Your Linux and Windows devices start keeping them within a few minutes."),
     ("frames_saved", "Apps saved."),
-    ("frames_off", "Frames are off. Pictures already kept stay on your devices."),
+    ("frames_off", "Frames are off. Pictures already kept stay on your devices, and shared ones aren't shared anymore."),
+    ("frames_shared", "Sharing that project's frames. Your devices upload them within a few minutes."),
+    ("frames_unshared", "That project's frames aren't shared anymore. Uploaded copies are deleted within a few minutes."),
     ("hackatime_connected", "Hackatime connected."),
     ("hackatime_disconnected", "Hackatime disconnected."),
     ("hackatime_on", "Sending to Hackatime. It shows up there within a few hours."),
@@ -206,6 +209,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
         labels_on,
         frames,
         frames_max: frames::MAX_APPS,
+        frames_storage: st.r2.is_some(),
         ranges: &RANGES,
     };
     Ok((status, axum::response::Html(page.render()?)).into_response())
@@ -320,6 +324,8 @@ pub struct FramesForm {
     csrf: String,
     on: Option<String>,
     apps: Option<String>,
+    project: Option<String>,
+    share: Option<String>,
 }
 
 pub async fn frames(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<FramesForm>) -> Res<Response> {
@@ -329,6 +335,21 @@ pub async fn frames(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<F
     }
     let c = st.pool.get().await?;
     let done = match (f.on.as_deref(), f.apps) {
+        _ if f.project.is_some() => {
+            let project: String = f.project.unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect();
+            if f.share.as_deref() == Some("1") {
+                c.execute(
+                    "UPDATE users SET frame_share = array_append(frame_share, $2)
+                     WHERE id = $1 AND NOT $2 = ANY(frame_share) AND cardinality(frame_share) < $3",
+                    &[&s.user.id, &project, &(frames::MAX_SHARE as i32)],
+                )
+                .await?;
+                "frames_shared"
+            } else {
+                c.execute("UPDATE users SET frame_share = array_remove(frame_share, $2) WHERE id = $1", &[&s.user.id, &project]).await?;
+                "frames_unshared"
+            }
+        }
         (_, Some(text)) => {
             c.execute("UPDATE users SET frame_apps = $2 WHERE id = $1", &[&s.user.id, &frames::clean_apps(&text)]).await?;
             "frames_saved"
@@ -338,7 +359,7 @@ pub async fn frames(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<F
             "frames_on"
         }
         _ => {
-            c.execute("UPDATE users SET frames_on = FALSE WHERE id = $1", &[&s.user.id]).await?;
+            c.execute("UPDATE users SET frames_on = FALSE, frame_share = '{}' WHERE id = $1", &[&s.user.id]).await?;
             "frames_off"
         }
     };

@@ -1319,10 +1319,12 @@ version = "0.1.52"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "blake3",
  "block2",
  "chrono",
  "chrono-tz",
  "dirs",
+ "getrandom 0.3.4",
  "jpeg-encoder",
  "kairos-core",
  "ksni",

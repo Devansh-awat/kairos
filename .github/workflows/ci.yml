@@ -68,7 +68,7 @@ jobs:
           export KAIROS_SIGNING_KEY
           release="target/release/kairos-release$ext"
           "$release" sign --dist dist --version "$version"
-          "$release" verify --dist dist --version "$version" --pubkey "$("$release" pubkey)"
+          MSYS_NO_PATHCONV=1 "$release" verify --dist dist --version "$version" --pubkey "$("$release" pubkey)"
           mkdir -p site/download/latest
           cp -R dist "site/download/$version"
           cp dist/manifest.json dist/manifest.json.sig site/download/latest/

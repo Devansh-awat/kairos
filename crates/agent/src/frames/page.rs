@@ -21,11 +21,18 @@ use crate::{now, Msg};
 pub const URL_FILE: &str = "frames-page";
 const MAX_BODY: u64 = 64 * 1024;
 const MAX_PICTURES: usize = 2000;
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const HTML: &str = include_str!("page/index.html");
 const JS: &str = include_str!("page/page.js");
 const CSS: &str = include_str!("page/page.css");
+const DRIP: &str = include_str!("../../../server/static/drip.js");
+const FONTS: [(&str, &[u8]); 4] = [
+    ("fonts/funnel-display.woff2", include_bytes!("../../../server/static/fonts/funnel-display.woff2")),
+    ("fonts/funnel-sans.woff2", include_bytes!("../../../server/static/fonts/funnel-sans.woff2")),
+    ("fonts/plex-mono-400.woff2", include_bytes!("../../../server/static/fonts/plex-mono-400.woff2")),
+    ("fonts/plex-mono-500.woff2", include_bytes!("../../../server/static/fonts/plex-mono-500.woff2")),
+];
 
 pub struct Page {
     dir: PathBuf,
@@ -152,6 +159,11 @@ pub fn answer(p: &Page, method: &str, path: &str, host: Option<&str>, origin: Op
         ("GET", "") => Answer { status: 200, kind: "text/html; charset=utf-8", body: HTML.as_bytes().to_vec() },
         ("GET", "page.js") => Answer { status: 200, kind: "text/javascript; charset=utf-8", body: JS.as_bytes().to_vec() },
         ("GET", "page.css") => Answer { status: 200, kind: "text/css; charset=utf-8", body: CSS.as_bytes().to_vec() },
+        ("GET", "drip.js") => Answer { status: 200, kind: "text/javascript; charset=utf-8", body: DRIP.as_bytes().to_vec() },
+        ("GET", r) if r.starts_with("fonts/") => match FONTS.iter().find(|(name, _)| *name == r) {
+            Some((_, bytes)) => Answer { status: 200, kind: "font/woff2", body: bytes.to_vec() },
+            None => Answer::error(404, "not found"),
+        },
         ("GET", "days") => Answer::json(200, &days(&p.dir)),
         ("GET", r) if r.starts_with("day/") => match valid_day(&r[4..]) {
             Some(d) => Answer::json(200, &day(&p.dir, d)),
@@ -166,7 +178,7 @@ pub fn answer(p: &Page, method: &str, path: &str, host: Option<&str>, origin: Op
             Ok(put) => put_in(p, put),
             Err(e) => Answer::error(400, &format!("invalid body: {e}")),
         },
-        (_, "" | "page.js" | "page.css" | "days" | "delete" | "project") => Answer::error(405, "method not allowed"),
+        (_, "" | "page.js" | "page.css" | "drip.js" | "days" | "delete" | "project") => Answer::error(405, "method not allowed"),
         _ => Answer::error(404, "not found"),
     }
 }
@@ -213,7 +225,6 @@ struct Shown {
     shared: bool,
     change: Option<f64>,
     front: Option<f64>,
-    pointer: Option<kairos_core::event::Pointer>,
 }
 
 fn day(dir: &Path, day: &str) -> serde_json::Value {
@@ -234,7 +245,7 @@ fn day(dir: &Path, day: &str) -> serde_json::Value {
     let mut frames = Vec::new();
     let mut projects: BTreeMap<String, ()> = super::known_projects().into_iter().map(|p| (p, ())).collect();
     for l in &index {
-        let Kind::Frame { app, change, picture, front, pointer } = &l.kind else { continue };
+        let Kind::Frame { app, change, picture, front, .. } = &l.kind else { continue };
         if picture.as_deref().is_some_and(|h| deleted.contains(h)) {
             continue;
         }
@@ -256,7 +267,6 @@ fn day(dir: &Path, day: &str) -> serde_json::Value {
             put: assigned.is_some(),
             change: *change,
             front: *front,
-            pointer: pointer.clone(),
         });
     }
     frames.sort_by(|a, b| a.ts.total_cmp(&b.ts));
@@ -383,6 +393,24 @@ mod tests {
         assert_eq!(html.kind, "text/html; charset=utf-8");
         let r = html.into_response();
         assert!(r.headers().iter().any(|h| h.field.equiv("Referrer-Policy") && h.value == "no-referrer"));
+    }
+
+    #[test]
+    fn every_file_the_page_loads_is_served() {
+        let dir = std::env::temp_dir().join(format!("kairos-page-files-{}", std::process::id()));
+        let (p, _rx) = page(&dir);
+        let mut wanted = Vec::new();
+        for (text, start, end) in [(HTML, "src=\"", '"'), (HTML, "href=\"", '"'), (CSS, "url(", ')')] {
+            wanted.extend(text.split(start).skip(1).map(|s| s.split(end).next().unwrap().to_string()));
+        }
+        assert!(wanted.iter().any(|w| w == "drip.js") && wanted.iter().filter(|w| w.starts_with("fonts/")).count() == 4, "{wanted:?}");
+        for w in wanted {
+            let a = get(&p, &w);
+            assert_eq!(a.status, 200, "{w}");
+            assert!(!a.body.is_empty(), "{w}");
+        }
+        assert_eq!(get(&p, "fonts/nope.woff2").status, 404);
+        assert_eq!(get(&p, "fonts/funnel-sans.woff2").kind, "font/woff2");
     }
 
     #[test]

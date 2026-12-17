@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const picked = new Set();
 let shown = null;
-let open = null;
+let open = -1;
 
 async function call(path, body) {
   const init = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
@@ -23,13 +23,23 @@ function el(tag, attrs = {}, ...kids) {
   return e;
 }
 
-const time = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const clock = (ts, seconds) => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}) });
+const plural = (n, one, many) => n + " " + (n === 1 ? one : many);
+const local = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+function dayName(day) {
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (day === local(today)) return "Today";
+  if (day === local(yesterday)) return "Yesterday";
+  const [y, m, d] = day.split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+}
 
 async function loadDays() {
   const days = await call("days");
-  const nav = $("days");
-  nav.replaceChildren(...days.map((d) => el("button", { type: "button", "data-day": d.day, onclick: () => showDay(d.day) }, d.day)));
-  if (days.length) showDay(days[0].day);
+  $("days").replaceChildren(...days.map((d) => el("button", { type: "button", class: "px", "data-day": d.day, onclick: () => showDay(d.day) }, dayName(d.day), el("span", {}, String(d.pictures)))));
+  if (days.length) await showDay(days[0].day);
   else $("empty").hidden = false;
 }
 
@@ -52,82 +62,96 @@ function runs(frames) {
   return out;
 }
 
+const withPicture = () => (shown ? shown.frames.filter((f) => f.picture) : []);
+
 function render() {
   const frames = shown ? shown.frames : [];
+  const pics = withPicture();
   $("empty").hidden = frames.length > 0;
+  $("stats").hidden = frames.length === 0;
+  $("n-pics").textContent = pics.length;
+  $("n-apps").textContent = new Set(frames.map((f) => f.app)).size;
+  $("n-shared").textContent = pics.filter((f) => f.shared).length;
   $("projects").replaceChildren(...(shown ? shown.projects : []).map((p) => el("option", { value: p })));
   $("frames").replaceChildren(...runs(frames).map((r) => {
-    const head = el("h2", {}, r.app, " ", r.project ? r.project : el("span", { class: "none" }, "No project"), " ",
-      el("span", { class: "when" }, time(r.frames[0].ts) + " to " + time(r.frames[r.frames.length - 1].ts)));
-    if (r.shared) head.append(el("span", { class: "tag" }, "Shared"));
-    return el("section", { class: "run" }, head, el("div", { class: "strip" }, ...r.frames.map(card)));
+    const first = r.frames[0].ts, last = r.frames[r.frames.length - 1].ts;
+    const n = r.frames.filter((f) => f.picture).length;
+    const head = el("div", { class: "runhead" }, el("h2", {}, r.app),
+      r.project ? el("span", { class: "chip px" }, r.project) : el("span", { class: "chip none px" }, "No project"));
+    if (r.shared) head.append(el("span", { class: "chip shared px" }, "Shared"));
+    head.append(el("span", { class: "when" }, (first === last ? clock(first) : clock(first) + " to " + clock(last)) + " · " + plural(n, "picture", "pictures")));
+    return el("section", { class: "run card px" }, head, el("div", { class: "strip" }, ...r.frames.map(card)));
   }));
   tools();
 }
 
 function card(f) {
   const look = f.picture
-    ? el("img", { src: `pic/${shown.day}/${f.picture}.jpg`, loading: "lazy", alt: "" })
-    : el("div", { class: "still" }, "No change");
-  const c = el("div", { class: "frame" + (picked.has(f.picture) ? " picked" : "") }, look,
-    el("div", { class: "meta" }, el("span", {}, time(f.ts)), el("span", {}, f.change == null ? "" : Math.round(f.change * 100) + "%")));
+    ? el("button", { type: "button", class: "open", "aria-label": "Open the picture from " + clock(f.ts, true), onclick: () => view(f) },
+      el("img", { src: `pic/${shown.day}/${f.picture}.jpg`, loading: "lazy", alt: "" }))
+    : el("div", { class: "still" }, "Nothing changed");
+  const c = el("div", { class: "frame px" + (picked.has(f.picture) ? " picked" : "") }, look, el("div", { class: "meta" }, el("span", {}, clock(f.ts, true))));
   if (f.picture) {
-    const box = el("input", { type: "checkbox", "aria-label": "Pick" });
+    const box = el("input", { type: "checkbox", "aria-label": "Pick the picture from " + clock(f.ts, true) });
     box.checked = picked.has(f.picture);
-    box.addEventListener("click", (e) => {
-      e.stopPropagation();
+    box.addEventListener("change", () => {
       if (box.checked) picked.add(f.picture);
       else picked.delete(f.picture);
       c.classList.toggle("picked", box.checked);
       tools();
     });
-    c.prepend(box);
-    look.addEventListener("click", () => view(f));
+    c.prepend(el("label", { class: "pick" }, box, el("span", { "aria-hidden": "true" })));
   }
   return c;
 }
 
 function tools() {
   $("tools").hidden = picked.size === 0;
-  $("picked").textContent = picked.size === 1 ? "1 frame" : picked.size + " frames";
+  $("frames").classList.toggle("picking", picked.size > 0);
+  $("picked").textContent = plural(picked.size, "picture", "pictures") + " picked";
 }
 
 function view(f) {
-  open = f;
-  const img = $("big");
-  img.onload = () => heat();
-  img.src = `pic/${shown.day}/${f.picture}.jpg`;
-  const p = f.pointer;
-  const facts = [time(f.ts), f.app, f.project || "No project"];
-  if (f.front != null) facts.push("covers " + Math.round(f.front) + "s");
-  if (f.change != null) facts.push(Math.round(f.change * 100) + "% changed");
-  if (p && p.clicks != null) facts.push(p.clicks + " clicks");
-  $("facts").textContent = facts.join(" · ");
-  $("viewer").showModal();
+  open = withPicture().indexOf(f);
+  draw();
+  if (!$("viewer").open) $("viewer").showModal();
 }
 
-function heat() {
-  const img = $("big"), canvas = $("heat");
-  canvas.width = img.clientWidth;
-  canvas.height = img.clientHeight;
-  const g = canvas.getContext("2d");
-  g.clearRect(0, 0, canvas.width, canvas.height);
-  const p = open && open.pointer;
-  if (!$("showheat").checked || !p || !p.grid.length) return;
-  const most = Math.max(...p.grid.map((c) => c[1]));
-  const w = canvas.width / 16, h = canvas.height / 9;
-  for (const [cell, n] of p.grid) {
-    g.fillStyle = `rgba(58, 51, 163, ${0.15 + 0.6 * (n / most)})`;
-    g.fillRect((cell % 16) * w, Math.floor(cell / 16) * h, w, h);
+function draw() {
+  const list = withPicture();
+  const f = list[open];
+  const img = $("big");
+  img.src = `pic/${shown.day}/${f.picture}.jpg`;
+  $("vwhen").textContent = `${dayName(shown.day)}, ${clock(f.ts, true)} · ${f.app}`;
+  const facts = [["Project", f.project || "none"]];
+  if (f.front != null) facts.push(["In front", Math.round(f.front) + " s"]);
+  if (f.change != null) facts.push(["Changed", Math.round(f.change * 100) + "%"]);
+  if (f.shared) facts.push(["Shared", "yes"]);
+  $("facts").replaceChildren(...facts.map(([k, v]) => el("li", {}, k + " ", el("b", {}, v))));
+  $("prev").disabled = open === 0;
+  $("next").disabled = open === list.length - 1;
+}
+
+function step(by) {
+  const list = withPicture();
+  if (open + by >= 0 && open + by < list.length) {
+    open += by;
+    draw();
   }
 }
 
-$("showheat").addEventListener("change", heat);
+$("prev").addEventListener("click", () => step(-1));
+$("next").addEventListener("click", () => step(1));
+$("viewer").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") step(-1);
+  if (e.key === "ArrowRight") step(1);
+});
 $("close").addEventListener("click", () => $("viewer").close());
 $("delete").addEventListener("click", async () => {
-  if (!open || !confirm("Delete this picture?")) return;
+  const f = withPicture()[open];
+  if (!f || !confirm("Delete this picture?")) return;
   try {
-    await call("delete", { day: shown.day, picture: open.picture });
+    await call("delete", { day: shown.day, picture: f.picture });
     $("viewer").close();
     await showDay(shown.day);
   } catch (e) {
@@ -147,4 +171,7 @@ $("put").addEventListener("click", async () => {
   }
 });
 
-loadDays().catch((e) => { $("empty").hidden = false; $("empty").textContent = "Couldn't load your frames: " + e.message; });
+loadDays().catch((e) => {
+  $("empty").hidden = false;
+  $("empty-text").textContent = "Couldn't load your frames: " + e.message;
+});

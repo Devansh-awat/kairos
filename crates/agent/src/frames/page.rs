@@ -1,6 +1,6 @@
 //! The frames page kairosd serves on this computer, at a path with a key only this user can read (the `frames-page`
 //! file in the data folder), so other web pages and other people on the computer can't see the pictures. The person
-//! looks over their frames there, deletes a picture (and the time it covers) and puts frames in a project.
+//! looks over their frames there, deletes a picture (and its making time) and puts frames in a project.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tiny_http::{Header, Request, Response};
 
-use super::{day_dir, lines, note, shared, Line, DIR};
+use super::{lines, note_in, shared, Line, DIR};
 use crate::diag::diag;
 use crate::{now, Msg};
 
@@ -291,14 +291,16 @@ fn delete(p: &Page, d: Delete) -> Answer {
         return Answer::error(400, "no such picture");
     }
     let Some(frame) = find(&p.dir, &d.day, &d.picture) else { return Answer::error(404, "no such picture") };
-    let file = day_dir(&p.dir, frame.ts).join(format!("{}.jpg", d.picture));
+    // The folder it was found in, which isn't the day of its time after the time zone changed.
+    let folder = p.dir.join(DIR).join(&d.day);
+    let file = folder.join(format!("{}.jpg", d.picture));
     if let Err(e) = fs::remove_file(&file) {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Answer::error(500, &format!("could not delete the picture: {e}"));
         }
     }
     let kind = Kind::FrameDeleted { picture: d.picture, at: frame.ts };
-    if let Err(e) = note(&p.dir, frame.ts, &Line { ts: now(), project: None, kind: kind.clone() }) {
+    if let Err(e) = note_in(&folder, &Line { ts: now(), project: None, kind: kind.clone() }) {
         diag!("kairosd: could not note a deleted frame: {e:#}");
     }
     let _ = p.msgs.send(Msg::Event(Event::new(now(), None, kind)));
@@ -320,7 +322,8 @@ fn put_in(p: &Page, put: Put) -> Answer {
     if project.is_empty() || project.len() > 200 || project.chars().any(char::is_control) {
         return Answer::error(400, "that isn't a project name");
     }
-    let index = lines(&p.dir.join(DIR).join(&put.day));
+    let folder = p.dir.join(DIR).join(&put.day);
+    let index = lines(&folder);
     let wanted: HashSet<&str> = put.pictures.iter().map(String::as_str).collect();
     let taken: Vec<(f64, &str)> = index
         .iter()
@@ -334,7 +337,7 @@ fn put_in(p: &Page, put: Put) -> Answer {
     }
     let at = taken.iter().map(|t| t.0).fold(f64::INFINITY, f64::min);
     let kind = Kind::FrameProject { pictures: taken.iter().map(|t| t.1.to_string()).collect(), at, to: project };
-    if let Err(e) = note(&p.dir, at, &Line { ts: now(), project: None, kind: kind.clone() }) {
+    if let Err(e) = note_in(&folder, &Line { ts: now(), project: None, kind: kind.clone() }) {
         diag!("kairosd: could not note frames put in a project: {e:#}");
     }
     let _ = p.msgs.send(Msg::Event(Event::new(now(), None, kind)));
@@ -344,7 +347,7 @@ fn put_in(p: &Page, put: Put) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::{keep, Image};
+    use crate::frames::{day_dir, keep, note, Image};
 
     fn page(dir: &Path) -> (Page, std::sync::mpsc::Receiver<Msg>) {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -429,6 +432,36 @@ mod tests {
         let shown = json_of(&get(&p, &format!("day/{day}")));
         assert_eq!(shown["frames"].as_array().unwrap().len(), 2, "the deleted one is gone");
         assert_eq!(get(&p, &format!("pic/{day}/{b}.jpg")).status, 404);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_frame_filed_under_another_day_is_deleted_and_moved_where_it_is() {
+        // After a time zone change a frame's time can fall on another day than the folder it was kept in.
+        let dir = std::env::temp_dir().join(format!("kairos-page-tz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (p, _rx) = page(&dir);
+        let ts = 1_800_000_000.0;
+        let a = keep(&dir, ts, &Image { w: 8, h: 8, rgb: vec![10; 192] }).unwrap();
+        let b = keep(&dir, ts, &Image { w: 8, h: 8, rgb: vec![200; 192] }).unwrap();
+        let frame = |picture: &str| Line {
+            ts,
+            project: None,
+            kind: Kind::Frame { app: "krita".into(), change: Some(0.5), picture: Some(picture.into()), front: Some(30.0), pointer: None },
+        };
+        note(&dir, ts, &frame(&a)).unwrap();
+        note(&dir, ts, &frame(&b)).unwrap();
+        let other = "2001-02-03";
+        fs::rename(day_dir(&dir, ts), dir.join(DIR).join(other)).unwrap();
+
+        assert_eq!(post(&p, "delete", &json!({ "day": other, "picture": a }).to_string()).status, 200);
+        assert!(!dir.join(DIR).join(other).join(format!("{a}.jpg")).exists());
+        assert_eq!(post(&p, "project", &json!({ "day": other, "pictures": [b], "project": "ada/ship" }).to_string()).status, 200);
+        let shown = json_of(&get(&p, &format!("day/{other}")));
+        let frames = shown["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 1, "the deleted one is gone");
+        assert_eq!(frames[0]["project"], "ada/ship");
+        assert!(!day_dir(&dir, ts).exists(), "nothing went to the day of its time");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

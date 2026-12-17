@@ -402,8 +402,12 @@ pub struct Line {
 
 /// Adds a line to the index of the day `day_of` is in.
 pub fn note(dir: &Path, day_of: f64, line: &Line) -> Result<()> {
-    let day = day_dir(dir, day_of);
-    fs::create_dir_all(&day)?;
+    note_in(&day_dir(dir, day_of), line)
+}
+
+/// Adds a line to the index of the day folder `day`.
+pub fn note_in(day: &Path, line: &Line) -> Result<()> {
+    fs::create_dir_all(day)?;
     let mut f = OpenOptions::new().create(true).append(true).open(day.join(INDEX))?;
     let mut json = serde_json::to_vec(line)?;
     json.push(b'\n');

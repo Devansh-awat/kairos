@@ -2,7 +2,7 @@
 //! file in the data folder), so other web pages and other people on the computer can't see the pictures. The person
 //! looks over their frames there, deletes a picture (and its making time) and puts frames in a project.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -243,7 +243,13 @@ fn day(dir: &Path, day: &str) -> serde_json::Value {
     }
     let share: HashSet<String> = shared().into_iter().collect();
     let mut frames = Vec::new();
-    let mut projects: BTreeMap<String, ()> = super::known_projects().into_iter().map(|p| (p, ())).collect();
+    let mut projects = recent_projects(dir);
+    let mut listed: HashSet<String> = projects.iter().cloned().collect();
+    for p in super::known_projects() {
+        if listed.insert(p.clone()) {
+            projects.push(p);
+        }
+    }
     for l in &index {
         let Kind::Frame { app, change, picture, front, .. } = &l.kind else { continue };
         if picture.as_deref().is_some_and(|h| deleted.contains(h)) {
@@ -256,7 +262,9 @@ fn day(dir: &Path, day: &str) -> serde_json::Value {
         let assigned = picture.as_deref().and_then(|h| put.get(h).copied());
         let project = assigned.map(str::to_string).or_else(|| l.project.clone());
         if let Some(p) = &project {
-            projects.insert(p.clone(), ());
+            if listed.insert(p.clone()) {
+                projects.push(p.clone());
+            }
         }
         frames.push(Shown {
             ts: l.ts,
@@ -270,7 +278,53 @@ fn day(dir: &Path, day: &str) -> serde_json::Value {
         });
     }
     frames.sort_by(|a, b| a.ts.total_cmp(&b.ts));
-    json!({ "day": day, "frames": frames, "projects": projects.into_keys().collect::<Vec<_>>() })
+    json!({ "day": day, "frames": frames, "projects": projects })
+}
+
+const RECENT_DAYS: i64 = 30;
+const MOST_PROJECTS: usize = 100;
+
+/// The projects this device worked on in the last month, newest first, from its own event log. Read again at most
+/// every few minutes, since the log is a few megabytes a day.
+fn recent_projects(dir: &Path) -> Vec<String> {
+    static CACHE: Mutex<Option<(PathBuf, std::time::Instant, Vec<String>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, when, list)) = cache.as_ref() {
+        if at == dir && when.elapsed().as_secs() < 300 {
+            return list.clone();
+        }
+    }
+    #[derive(Deserialize)]
+    struct Logged {
+        project: Option<String>,
+    }
+    let oldest = (chrono::Local::now() - chrono::Duration::days(RECENT_DAYS)).format("events-%Y-%m-%d.jsonl").to_string();
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl") && n >= oldest.as_str()))
+        .collect();
+    files.sort();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for file in files.iter().rev() {
+        let Ok(text) = fs::read_to_string(file) else { continue };
+        for line in text.lines().rev().filter(|l| l.contains("\"project\":")) {
+            if let Ok(Logged { project: Some(p) }) = serde_json::from_str(line) {
+                if seen.insert(p.clone()) {
+                    out.push(p);
+                }
+            }
+        }
+        if out.len() >= MOST_PROJECTS {
+            break;
+        }
+    }
+    out.truncate(MOST_PROJECTS);
+    *cache = Some((dir.to_path_buf(), std::time::Instant::now(), out.clone()));
+    out
 }
 
 fn picture(dir: &Path, rest: &str) -> Answer {
@@ -411,6 +465,23 @@ mod tests {
         }
         assert_eq!(get(&p, "fonts/nope.woff2").status, 404);
         assert_eq!(get(&p, "fonts/funnel-sans.woff2").kind, "font/woff2");
+    }
+
+    #[test]
+    fn the_project_list_is_this_devices_recent_projects_newest_first() {
+        let dir = std::env::temp_dir().join(format!("kairos-page-projects-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (p, _rx) = page(&dir);
+        let day = |ago: i64| (chrono::Local::now() - chrono::Duration::days(ago)).format("events-%Y-%m-%d.jsonl").to_string();
+        fs::write(dir.join(day(40)), "{\"ts\":1.0,\"project\":\"ada/ancient\",\"kind\":\"present\"}\n").unwrap();
+        fs::write(dir.join(day(10)), "{\"ts\":2.0,\"project\":\"ada/old\",\"kind\":\"present\"}\n{\"ts\":3.0,\"project\":\"ada/new\",\"kind\":\"present\"}\n").unwrap();
+        fs::write(dir.join(day(0)), "{\"ts\":4.0,\"project\":\"ada/new\",\"kind\":\"present\"}\n{\"ts\":5.0,\"project\":null,\"kind\":\"present\"}\nnot json \"project\":\n").unwrap();
+        let shown = json_of(&get(&p, "day/2026-01-01"));
+        let projects: Vec<&str> = shown["projects"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(projects[..2], ["ada/new", "ada/old"]);
+        assert!(!projects.contains(&"ada/ancient"), "{projects:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

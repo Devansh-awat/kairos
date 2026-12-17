@@ -47,7 +47,7 @@ h1, h2 { font-family: 'Funnel Display', system-ui, sans-serif; margin: 0; letter
 button, input { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-.top :focus-visible, .tools :focus-visible { outline-color: #ffd166; }
+.top :focus-visible, .tools :focus-visible { outline-color: #fff; }
 .wrap { max-width: 1240px; margin: 0 auto; padding: 0 max(20px, env(safe-area-inset-left, 0px)); }
 
 .px {
@@ -76,7 +76,10 @@ button { cursor: pointer; }
 .hstats li { --pxc: rgba(255, 255, 255, .3); background: rgba(255, 255, 255, .07); padding: 12px 18px; min-width: 104px; }
 .hstats span { display: block; font-size: 13px; color: #dcd9f7; }
 .hstats b { display: block; font: 700 26px/1.2 'Funnel Display', sans-serif; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-.days { display: flex; flex-wrap: wrap; gap: 10px; padding-bottom: 6px; }
+.dayrow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 20px; padding-bottom: 6px; }
+.days { display: flex; flex-wrap: wrap; gap: 10px; }
+.dayacts { display: flex; align-items: center; gap: 16px; }
+.dayacts .link { color: #fff; }
 .days button { --pxc: rgba(255, 255, 255, .35); background: transparent; border: 0; color: #fff; padding: 7px 12px; font-size: 14px; font-weight: 600; }
 .days button span { margin-left: 8px; font: 400 12px 'IBM Plex Mono', monospace; color: #c9c4f5; }
 .days button[aria-current="true"] { --pxc: #fff; background: #fff; color: #1d1633; }
@@ -93,17 +96,18 @@ main { padding-bottom: 40px; }
 .chip.shared { --pxc: var(--online); color: var(--online); background: transparent; }
 .when { margin-left: auto; font: 400 13px 'IBM Plex Mono', monospace; color: var(--soft); }
 .strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; }
-.frame { --pxc: var(--line); position: relative; background: var(--tint); }
-.frame:hover, .frame.picked { --pxc: var(--field); }
-.frame .open { display: block; width: 100%; padding: 0; border: 0; background: none; }
+.frame { --pxc: var(--line); position: relative; display: block; background: var(--tint); }
+label.frame { cursor: pointer; }
+label.frame:hover, .frame.picked { --pxc: var(--field); }
+.frame > input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.frame:has(> input:focus-visible) { outline: 3px solid var(--accent); outline-offset: 3px; }
 .frame img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top; }
 .frame .still { display: flex; align-items: center; justify-content: center; aspect-ratio: 16 / 10; color: var(--soft); font-size: 13px; }
 .frame .meta { display: flex; justify-content: space-between; gap: 8px; padding: 6px 8px; background: var(--card); font: 400 12px 'IBM Plex Mono', monospace; color: var(--soft); }
 .frame .meta b { font-weight: 500; color: var(--online); }
-.pick { position: absolute; top: 8px; left: 8px; width: 26px; height: 26px; display: grid; place-items: center; background: rgba(255, 255, 255, .92); color: #fff; opacity: 0; transition: opacity .12s; cursor: pointer; }
-.pick input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.pick { position: absolute; top: 8px; left: 8px; width: 26px; height: 26px; display: grid; place-items: center; background: rgba(255, 255, 255, .92); opacity: 0; transition: opacity .12s; pointer-events: none; }
 .pick span { width: 14px; height: 14px; border: 2px solid #1d1633; }
-.frame:hover .pick, .pick:focus-within, .picking .pick { opacity: 1; }
+.frame:hover .pick, .frame:has(> input:focus-visible) .pick, .picking .pick { opacity: 1; }
 .picked .pick { background: var(--field); }
 .picked .pick span { border-color: #fff; background: #fff; box-shadow: inset 0 0 0 2px var(--field); }
 
@@ -112,7 +116,7 @@ main { padding-bottom: 40px; }
 .empty p { margin: 0; color: var(--soft); }
 
 .tools { --pxc: #1d1633; position: fixed; z-index: 3; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 18px; background: var(--field); color: #fff; width: max-content; max-width: calc(100vw - 32px); flex-wrap: wrap; }
-.tools input { border: 0; padding: 9px 10px; min-width: 220px; background: #fff; color: #1d1633; }
+.tools select, .tools input { border: 0; padding: 9px 10px; min-width: 220px; max-width: 320px; background: #fff; color: #1d1633; font: inherit; font-size: 15px; }
 .tools .link { color: #fff; }
 
 dialog.px { --pxc: var(--edge); border: 0; padding: 0; margin: auto; width: min(1240px, 94vw); max-height: 94vh; background: var(--card); color: var(--ink); overflow: auto; }
@@ -121,10 +125,14 @@ dialog::backdrop { background: rgb(29 22 51 / .72); }
 .vtop b { flex: 1; font: 500 14px 'IBM Plex Mono', monospace; }
 .shot { display: grid; grid-template-columns: 48px minmax(0, 1fr) 48px; align-items: center; background: var(--tint); padding: 14px 0; }
 .pic { position: relative; justify-self: center; }
-.pic img { display: block; max-width: 100%; max-height: calc(94vh - 190px); }
+.pic img { display: block; max-width: 100%; max-height: calc(94vh - 250px); }
 .step { justify-self: center; width: 36px; height: 36px; border: 0; background: none; font: 700 30px/1 'Funnel Display', sans-serif; color: var(--soft); }
 .step:hover { color: var(--ink); }
 .step:disabled { visibility: hidden; }
+.vbar { display: flex; align-items: center; gap: 16px; padding: 12px 18px 0; }
+.vbar .btn { min-width: 86px; }
+.vbar input { flex: 1; accent-color: var(--field); }
+#vpos { min-width: 92px; text-align: right; font: 400 13px 'IBM Plex Mono', monospace; color: var(--soft); }
 .facts { list-style: none; display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; padding: 0; flex: 1; font-size: 14px; color: var(--soft); }
 .facts b { color: var(--ink); font-weight: 600; }
 

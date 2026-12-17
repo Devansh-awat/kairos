@@ -4,6 +4,7 @@ const $ = (id) => document.getElementById(id);
 const picked = new Set();
 let shown = null;
 let open = -1;
+let timer = null;
 
 async function call(path, body) {
   const init = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
@@ -69,10 +70,17 @@ function render() {
   const pics = withPicture();
   $("empty").hidden = frames.length > 0;
   $("stats").hidden = frames.length === 0;
+  $("dayacts").hidden = pics.length === 0;
   $("n-pics").textContent = pics.length;
   $("n-apps").textContent = new Set(frames.map((f) => f.app)).size;
   $("n-shared").textContent = pics.filter((f) => f.shared).length;
-  $("projects").replaceChildren(...(shown ? shown.projects : []).map((p) => el("option", { value: p })));
+  const chosen = $("project").value, typing = !!$("other-option")?.selected;
+  $("project").replaceChildren(el("option", { value: "" }, "Pick a project"),
+    ...(shown ? shown.projects : []).map((p) => el("option", { value: p }, p)),
+    el("option", { value: "", id: "other-option" }, "Other…"));
+  if (typing) $("other-option").selected = true;
+  else if (chosen && shown && shown.projects.includes(chosen)) $("project").value = chosen;
+  $("other").hidden = !$("other-option").selected;
   $("frames").replaceChildren(...runs(frames).map((r) => {
     const first = r.frames[0].ts, last = r.frames[r.frames.length - 1].ts;
     const n = r.frames.filter((f) => f.picture).length;
@@ -86,22 +94,19 @@ function render() {
 }
 
 function card(f) {
-  const look = f.picture
-    ? el("button", { type: "button", class: "open", "aria-label": "Open the picture from " + clock(f.ts, true), onclick: () => view(f) },
-      el("img", { src: `pic/${shown.day}/${f.picture}.jpg`, loading: "lazy", alt: "" }))
-    : el("div", { class: "still" }, "Nothing changed");
-  const c = el("div", { class: "frame px" + (picked.has(f.picture) ? " picked" : "") }, look, el("div", { class: "meta" }, el("span", {}, clock(f.ts, true))));
-  if (f.picture) {
-    const box = el("input", { type: "checkbox", "aria-label": "Pick the picture from " + clock(f.ts, true) });
-    box.checked = picked.has(f.picture);
-    box.addEventListener("change", () => {
-      if (box.checked) picked.add(f.picture);
-      else picked.delete(f.picture);
-      c.classList.toggle("picked", box.checked);
-      tools();
-    });
-    c.prepend(el("label", { class: "pick" }, box, el("span", { "aria-hidden": "true" })));
-  }
+  const meta = el("div", { class: "meta" }, el("span", {}, clock(f.ts, true)));
+  if (!f.picture) return el("div", { class: "frame px" }, el("div", { class: "still" }, "Nothing changed"), meta);
+  const box = el("input", { type: "checkbox", "aria-label": "Pick the picture from " + clock(f.ts, true) });
+  box.checked = picked.has(f.picture);
+  const c = el("label", { class: "frame px" + (box.checked ? " picked" : "") },
+    box, el("span", { class: "pick", "aria-hidden": "true" }, el("span")),
+    el("img", { src: `pic/${shown.day}/${f.picture}.jpg`, loading: "lazy", alt: "" }), meta);
+  box.addEventListener("change", () => {
+    if (box.checked) picked.add(f.picture);
+    else picked.delete(f.picture);
+    c.classList.toggle("picked", box.checked);
+    tools();
+  });
   return c;
 }
 
@@ -111,10 +116,31 @@ function tools() {
   $("picked").textContent = plural(picked.size, "picture", "pictures") + " picked";
 }
 
-function view(f) {
-  open = withPicture().indexOf(f);
+function watch() {
+  open = 0;
   draw();
-  if (!$("viewer").open) $("viewer").showModal();
+  $("viewer").showModal();
+  play();
+}
+
+function play() {
+  clearInterval(timer);
+  if (open >= withPicture().length - 1) open = 0;
+  draw();
+  $("playing").textContent = "Pause";
+  timer = setInterval(() => {
+    if (!$("big").complete) return;
+    if (open < withPicture().length - 1) {
+      open += 1;
+      draw();
+    } else pause();
+  }, 300);
+}
+
+function pause() {
+  clearInterval(timer);
+  timer = null;
+  $("playing").textContent = "Play";
 }
 
 function draw() {
@@ -130,9 +156,13 @@ function draw() {
   $("facts").replaceChildren(...facts.map(([k, v]) => el("li", {}, k + " ", el("b", {}, v))));
   $("prev").disabled = open === 0;
   $("next").disabled = open === list.length - 1;
+  $("scrub").max = String(list.length - 1);
+  $("scrub").value = String(open);
+  $("vpos").textContent = `${open + 1} of ${list.length}`;
 }
 
 function step(by) {
+  pause();
   const list = withPicture();
   if (open + by >= 0 && open + by < list.length) {
     open += by;
@@ -145,26 +175,68 @@ $("next").addEventListener("click", () => step(1));
 $("viewer").addEventListener("keydown", (e) => {
   if (e.key === "ArrowLeft") step(-1);
   if (e.key === "ArrowRight") step(1);
+  if (e.key === " " && e.target.tagName !== "BUTTON") {
+    e.preventDefault();
+    timer ? pause() : play();
+  }
 });
+$("viewer").addEventListener("close", pause);
 $("close").addEventListener("click", () => $("viewer").close());
+$("watch").addEventListener("click", watch);
+$("playing").addEventListener("click", () => (timer ? pause() : play()));
+$("scrub").addEventListener("input", () => {
+  pause();
+  open = Number($("scrub").value);
+  draw();
+});
 $("delete").addEventListener("click", async () => {
+  pause();
   const f = withPicture()[open];
   if (!f || !confirm("Delete this picture?")) return;
   try {
     await call("delete", { day: shown.day, picture: f.picture });
-    $("viewer").close();
     await showDay(shown.day);
+    const left = withPicture().length;
+    if (!left) return $("viewer").close();
+    open = Math.min(open, left - 1);
+    draw();
   } catch (e) {
     alert("Couldn't delete it: " + e.message);
   }
 });
+$("all").addEventListener("click", () => {
+  for (const f of withPicture()) picked.add(f.picture);
+  render();
+});
 $("clear").addEventListener("click", () => { picked.clear(); render(); });
+$("remove").addEventListener("click", async () => {
+  const pictures = [...picked];
+  if (!confirm(`Delete ${plural(pictures.length, "picture", "pictures")}?`)) return;
+  try {
+    for (const picture of pictures) await call("delete", { day: shown.day, picture });
+  } catch (e) {
+    alert("Couldn't delete them: " + e.message);
+  }
+  await showDay(shown.day);
+});
+$("project").addEventListener("change", () => {
+  $("project").setCustomValidity("");
+  $("other").hidden = !$("other-option").selected;
+  if (!$("other").hidden) $("other").focus();
+});
+$("other").addEventListener("input", () => $("other").setCustomValidity(""));
 $("put").addEventListener("click", async () => {
-  const project = $("project").value.trim();
-  if (!project) return $("project").focus();
+  const typing = $("other-option").selected;
+  const box = typing ? $("other") : $("project");
+  const project = box.value.trim();
+  if (!project) {
+    box.setCustomValidity(typing ? "Type a project name first." : "Pick a project first.");
+    return box.reportValidity();
+  }
   try {
     await call("project", { day: shown.day, pictures: [...picked], project });
     $("project").value = "";
+    $("other").value = "";
     await showDay(shown.day);
   } catch (e) {
     alert("Couldn't put them in " + project + ": " + e.message);

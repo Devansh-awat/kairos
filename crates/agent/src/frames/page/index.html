@@ -28,7 +28,13 @@
         <li class="px"><span>Shared</span><b id="n-shared"></b></li>
       </ul>
     </div>
-    <nav class="days" id="days" aria-label="Days"></nav>
+    <div class="dayrow">
+      <nav class="days" id="days" aria-label="Days"></nav>
+      <div class="dayacts" id="dayacts" hidden>
+        <button id="all" type="button" class="link">Pick all</button>
+        <button id="watch" type="button" class="btn light px">Watch the day</button>
+      </div>
+    </div>
   </div>
 </header>
 <canvas class="drip" aria-hidden="true"></canvas>
@@ -41,9 +47,10 @@
 </main>
 <div id="tools" class="tools px" hidden>
   <b id="picked"></b>
-  <input id="project" list="projects" placeholder="Project" autocomplete="off" maxlength="200" aria-label="Project">
-  <datalist id="projects"></datalist>
+  <select id="project" aria-label="Project"></select>
+  <input id="other" placeholder="Project name" autocomplete="off" maxlength="200" aria-label="Project name" hidden>
   <button id="put" type="button" class="btn light px">Put in project</button>
+  <button id="remove" type="button" class="link">Delete</button>
   <button id="clear" type="button" class="link">Clear</button>
 </div>
 <dialog id="viewer" class="px">
@@ -55,6 +62,11 @@
     <button id="prev" type="button" class="step" aria-label="Previous picture">&lsaquo;</button>
     <div class="pic"><img id="big" alt=""></div>
     <button id="next" type="button" class="step" aria-label="Next picture">&rsaquo;</button>
+  </div>
+  <div class="vbar">
+    <button id="playing" type="button" class="btn px">Pause</button>
+    <input id="scrub" type="range" min="0" value="0" aria-label="Where in the day">
+    <span id="vpos"></span>
   </div>
   <div class="vbottom">
     <ul id="facts" class="facts"></ul>

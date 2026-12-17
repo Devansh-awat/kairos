@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
 use kairos_core::account::{self, Account};
-use kairos_core::event::{Class, Event, Kind, Pointer, GRID_H, GRID_W};
+use kairos_core::event::{Class, Event, Kind, Pointer, Testing, GRID_H, GRID_W};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +180,7 @@ pub struct Target {
     pub wclass: String,
     pub class: Class,
     pub project: Option<String>,
+    pub testing: Option<Testing>,
     /// When the window came to front.
     pub since: f64,
 }
@@ -231,7 +232,8 @@ pub fn making_app(name: &str, wclass: &str) -> Option<String> {
 }
 
 /// What a frame of the window in front is of: a making app's window, or the person's own program in its project (by its
-/// list entry when it has one, else its program name).
+/// list entry when it has one, else its program name). Own means its file is in the project or a runtime started there
+/// runs it, so a player or editor merely started from the project's folder gets no frames.
 pub fn pick(t: &Target, extra: &[String]) -> Option<String> {
     match t.class {
         Class::Making => listed(&t.name, &t.wclass, extra),
@@ -240,7 +242,7 @@ pub fn pick(t: &Target, extra: &[String]) -> Option<String> {
             if t.name.is_empty() || is_browser(&t.name, &wclass) || is_terminal(&t.name, &wclass) || titles_matter(&t.name, &wclass) {
                 return None;
             }
-            listed(&t.name, &t.wclass, extra).or_else(|| Some(t.name.clone()))
+            listed(&t.name, &t.wclass, extra).or_else(|| matches!(t.testing, Some(Testing::Program | Testing::Runtime)).then(|| t.name.clone()))
         }
         _ => None,
     }
@@ -571,7 +573,8 @@ mod tests {
     use super::*;
 
     fn t(name: &str, wclass: &str, class: Class, project: Option<&str>) -> Target {
-        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into), since: 0.0 }
+        let testing = (class == Class::Testing).then_some(Testing::Program);
+        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into), testing, since: 0.0 }
     }
 
     #[test]
@@ -584,6 +587,17 @@ mod tests {
         assert_eq!(pick(&t("solvespace", "SolveSpace", Class::Making, None), &[]), None);
         assert_eq!(pick(&t("python3", "pygame", Class::Testing, None), &[]), None);
         assert_eq!(pick(&t("blender", "Blender", Class::Other, None), &[]), None, "Other stays out: frames off or an excluded file");
+    }
+
+    #[test]
+    fn a_program_only_started_from_the_project_folder_is_not_picked() {
+        let started = |name: &str, testing| Target { testing: Some(testing), ..t(name, name, Class::Testing, Some("game")) };
+        assert_eq!(pick(&started("mpv", Testing::Folder), &[]), None, "a player opened from a shell in the project");
+        assert_eq!(pick(&started("notepad", Testing::Folder), &[]), None);
+        assert_eq!(pick(&started("game", Testing::Program), &[]), Some("game".into()));
+        assert_eq!(pick(&started("python3", Testing::Runtime), &[]), Some("python3".into()));
+        assert_eq!(pick(&started("krita", Testing::Folder), &[]), Some("krita".into()), "a making app still is");
+        assert_eq!(pick(&started("mpv", Testing::Folder), &["mpv".into()]), Some("mpv".into()), "added by the person");
     }
 
     #[test]

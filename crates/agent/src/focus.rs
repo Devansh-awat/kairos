@@ -65,6 +65,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     wclass: fg.wclass.clone(),
                     class: c.class,
                     project: c.project.as_ref().map(|p| p.id.clone()),
+                    testing: c.testing,
                     since: now(),
                 }));
                 if runs_children(&c.app, &fg.wclass) || is_opencode_desktop(&c.app, &fg.wclass) {

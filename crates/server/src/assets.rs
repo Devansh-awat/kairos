@@ -19,6 +19,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("dash.js", include_bytes!("../static/dash.js")),
     ("landing.js", include_bytes!("../static/landing.js")),
     ("settings.js", include_bytes!("../static/settings.js")),
+    ("timelapse.js", include_bytes!("../static/timelapse.js")),
 ];
 
 struct File {

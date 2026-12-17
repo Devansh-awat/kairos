@@ -22,13 +22,13 @@ pub const MAX_APPS: usize = 50;
 const MAX_APP_LEN: usize = 100;
 pub const MAX_SHARE: usize = 50;
 pub const MAX_PICTURE: usize = 2 * 1024 * 1024;
-/// Devices keep frames 30 days, so older ones may be gone.
-const WANT_SECS: f64 = 28.0 * 86_400.0;
+/// Devices keep pictures 30 days by their own calendar, so nothing older is asked for.
+const WANT_SECS: f64 = 32.0 * 86_400.0;
 const WANT_MAX: i64 = 100;
 
 /// The project a frame counts for, through merges: the one the person put it in, else the one it was taken in. Needs
 /// `frames f` and `users u`.
-const SHARED: &str = "LEFT JOIN project_aliases a ON a.user_id = f.user_id AND a.alias = COALESCE(f.moved_to, f.project)";
+pub const SHARED: &str = "LEFT JOIN project_aliases a ON a.user_id = f.user_id AND a.alias = COALESCE(f.moved_to, f.project)";
 const IS_SHARED: &str = "COALESCE(COALESCE(a.canonical, f.moved_to, f.project) = ANY(u.frame_share) AND u.frames_on, FALSE)";
 
 pub struct Settings {
@@ -179,17 +179,14 @@ pub async fn gone(State(st): State<St>, h: HeaderMap, Json(g): Json<Gone>) -> Re
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Removes copies nobody shares anymore: frames deleted on the device, put in a project that isn't shared, of a
-/// project that stopped being shared, or whose row went with its device or account.
+/// Removes the copies of frames deleted on the device, and of rows that went with their device or account. Copies stay
+/// when the person stops sharing or turns frames off.
 pub async fn cleanup(st: &St) -> Result<usize> {
     let Some(r2) = &st.r2 else { return Ok(0) };
     let c = st.pool.get().await?;
     let stale = c
         .query(
-            &format!(
-                "SELECT f.user_id, f.picture FROM frames f JOIN users u ON u.id = f.user_id {SHARED}
-                 WHERE f.stored_at IS NOT NULL AND (f.deleted_at IS NOT NULL OR NOT {IS_SHARED}) LIMIT 500"
-            ),
+            "SELECT user_id, picture FROM frames WHERE stored_at IS NOT NULL AND deleted_at IS NOT NULL LIMIT 500",
             &[],
         )
         .await?;

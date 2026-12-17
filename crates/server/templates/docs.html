@@ -88,6 +88,13 @@
   "repo_url": "https://github.com/acme/app", "total_heartbeats": 482,
   "first_heartbeat": "2026-06-01T15:30:00Z", "last_heartbeat": "2026-06-06T18:45:00Z",
   "hackatime_seconds": 0, "archived": false }</pre>
+    <p>If the person shares Kairos Frames of a project, your key also gets <code>"frames": {"shared": 120, "timelapse": "https://…"}</code>. The timelapse link plays them and works without a key.</p>
+
+    <h3><code>GET /api/v1/users/:user/frames/:name</code></h3>
+    <p>A project's shared frames, oldest first, 500 at a time. Needs your key.</p>
+    <pre>{ "project": "acme/app", "timelapse": "https://…", "next_after": 1717691820.5,
+  "frames": [{ "time": "2026-06-01T15:30:00Z", "app": "krita", "picture": "https://…?pic=…" }] }</pre>
+    <p>Pass <code>next_after</code> back as <code>?after=</code> for the next ones. It's null on the last page. Fetch pictures at most 10 a second.</p>
 
     <h3><code>GET /api/v1/users/:user/heartbeats/spans</code></h3>
     <p>Focus time as runs: <code>{"spans": [{"start_time": 1717689600.0, "end_time": 1717691820.5, "duration": 2220}]}</code>. Needs your key.</p>

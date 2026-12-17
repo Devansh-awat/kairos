@@ -130,6 +130,7 @@ pub fn router(st: St) -> Router {
         .route("/extension", get(web::extension::page))
         .route("/@{username}", get(web::pages::profile))
         .route("/@{username}/badge.svg", get(web::badge::svg))
+        .route("/timelapse/{user_id}/{mac}/{*project}", get(web::timelapse::page))
         .route("/@{username}/p/{*project}", get(web::project::page))
         .route("/device", get(web::device::page))
         .route("/device/approve", post(web::device::approve))

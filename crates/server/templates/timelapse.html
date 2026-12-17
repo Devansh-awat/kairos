@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% block meta %}<meta name="robots" content="noindex">{% endblock %}
+
+{% block head %}
+  <div class="head">
+    <div>
+      <p class="crumb">{{ username }} / Kairos Frames</p>
+      <h1>{{ project }}</h1>
+      <p class="sub">{{ total }} frames{% if total > frames.len() %}, showing {{ frames.len() }} spread across them{% endif %}</p>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body %}
+  {% if frames.is_empty() %}
+    <div class="card px"><p class="muted">No frames here yet.</p></div>
+  {% else %}
+    <div class="lapse card px">
+      <div class="lapse-bar">
+        <button class="btn px" id="lapse-play" type="button">Play</button>
+        <input id="lapse-at" type="range" min="0" max="{{ frames.len() - 1 }}" value="0" aria-label="Frame">
+        <span id="lapse-when"></span>
+      </div>
+      <img id="lapse-pic" src="?pic={{ frames[0].picture }}" alt="Frame 1 of {{ frames.len() }}">
+    </div>
+    <ol id="lapse-frames" hidden>
+      {%- for f in frames %}<li data-pic="{{ f.picture }}" data-ts="{{ f.ts }}" data-app="{{ f.app }}"></li>{% endfor -%}
+    </ol>
+  {% endif %}
+{% endblock %}
+
+{% block scripts %}<script src="{{ base.timelapse_js }}" nonce="{{ base.nonce }}"></script>{% endblock %}

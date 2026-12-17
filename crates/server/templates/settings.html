@@ -209,7 +209,7 @@ api_key = {{ k }}</pre>
         </form>
         {% if frames_storage && !f.projects.is_empty() %}
           <h4>Share with programs you join</h4>
-          <p class="muted small">A shared project's frames from the last 4 weeks are uploaded, so reviewers can see how you made it. Stop sharing and the uploaded copies are deleted.</p>
+          <p class="muted small">A shared project's frames are uploaded, so reviewers can see how you made it. If you stop, what's already uploaded stays.</p>
           <ul class="list">
             {% for (p, n) in f.projects %}
               <li>

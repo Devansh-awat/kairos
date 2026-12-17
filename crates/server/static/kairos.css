@@ -2052,3 +2052,30 @@ p code {
 .doc .table td {
   vertical-align: top;
 }
+
+.lapse img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 70vh;
+  object-fit: contain;
+  background: var(--tint);
+}
+
+.lapse-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.lapse-bar input {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--field);
+}
+
+.lapse-bar span {
+  font: 14px 'IBM Plex Mono',monospace;
+  color: var(--soft);
+}

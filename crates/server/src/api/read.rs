@@ -21,6 +21,7 @@ use crate::leaderboard::{self, Period};
 use crate::limits::{self, Bucket};
 use crate::programs::{self, Key};
 use crate::util::{bearer, err, now, urlenc, Res};
+use crate::web::timelapse;
 use crate::{accounts, streak, St};
 
 const HEARTBEAT_TIMEOUT: f64 = 120.0;
@@ -37,6 +38,7 @@ pub fn router() -> Router<St> {
         .route("/api/v1/users/{username}/projects", get(projects))
         .route("/api/v1/users/{username}/projects/details", get(projects_details))
         .route("/api/v1/users/{username}/project/{*name}", get(project))
+        .route("/api/v1/users/{username}/frames/{*name}", get(frames))
         .route("/api/v1/users/{username}/heartbeats/spans", get(heartbeat_spans))
         .route("/api/v1/users/{username}/trust_factor", get(trust_factor))
         .route("/api/v1/leaderboard", get(daily_board))
@@ -995,6 +997,9 @@ async fn project(
     let mut rows = project_rows(&st, &t, &hidden, win, Some(only.as_slice())).await?;
     let ht = hackatime_side(&st, &h, &caller, &t).await?;
     add_hackatime_rows(&st, t.user.id, &ht, win, Some(only.as_slice()), &mut rows).await?;
+    if access.sees_hidden() {
+        add_frames(&st, t.user.id, &mut rows).await?;
+    }
     rows.into_iter().next().map(|r| Json(r).into_response()).ok_or_else(|| err(StatusCode::NOT_FOUND, "found nuthin"))
 }
 
@@ -1019,11 +1024,61 @@ async fn projects_details(
     let mut rows = project_rows(&st, &t, &hidden, win, only).await?;
     let ht = hackatime_side(&st, &h, &caller, &t).await?;
     let status = add_hackatime_rows(&st, t.user.id, &ht, win, only, &mut rows).await?;
+    if access.sees_hidden() {
+        add_frames(&st, t.user.id, &mut rows).await?;
+    }
     let mut body = json!({ "projects": rows });
     if let Some(status) = status {
         body["kairos"] = json!({ "hackatime": status.as_str() });
     }
     Ok(Json(body).into_response())
+}
+
+/// The frames a person shared of each project and the timelapse link to them. Only the owner and programs see these.
+async fn add_frames(st: &St, user_id: i64, rows: &mut [Value]) -> Res<()> {
+    let counts = timelapse::counts(&st.pool.get().await?, user_id).await?;
+    for row in rows.iter_mut() {
+        let Some(name) = row["name"].as_str().map(String::from) else { continue };
+        if let Some(n) = counts.get(&name) {
+            row["frames"] = json!({ "shared": n, "timelapse": timelapse::url(st, user_id, &name) });
+        }
+    }
+    Ok(())
+}
+
+const FRAMES_PAGE: i64 = 500;
+
+/// A project's shared frames, oldest first, FRAMES_PAGE at a time: pass `next_after` back as `after` for the next ones.
+async fn frames(
+    State(st): State<St>,
+    h: HeaderMap,
+    ext: Extensions,
+    Path((ident, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res<Response> {
+    let p = P(q);
+    let caller = authenticate(&st, &h, &ext, &p).await?;
+    let (t, access) = open(&st, &caller, &ident, "frames").await?;
+    if !access.sees_hidden() {
+        return Err(err(StatusCode::FORBIDDEN, "frames are only for the person and their programs"));
+    }
+    if name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "whats the name?"));
+    }
+    let after = match p.get("after") {
+        None => f64::NEG_INFINITY,
+        Some(s) => s.trim().parse::<f64>().ok().filter(|t| t.is_finite()).ok_or_else(|| unprocessable("Invalid after".into()))?,
+    };
+    let c = st.pool.get().await?;
+    let project = aliases::canonical_list(&c, t.user.id, &[name]).await?.pop().unwrap_or_default();
+    let shown = timelapse::shown(&c, t.user.id, &project, after, FRAMES_PAGE).await?;
+    let link = timelapse::url(&st, t.user.id, &project);
+    let next = shown.last().filter(|_| shown.len() as i64 == FRAMES_PAGE).map(|f| f.ts);
+    let frames: Vec<Value> = shown
+        .iter()
+        .map(|f| json!({ "time": iso(f.ts), "app": f.app, "picture": link.as_ref().map(|l| format!("{l}?pic={}", f.picture)) }))
+        .collect();
+    Ok(Json(json!({ "project": project, "timelapse": link, "frames": frames, "next_after": next })).into_response())
 }
 
 async fn heartbeat_spans(

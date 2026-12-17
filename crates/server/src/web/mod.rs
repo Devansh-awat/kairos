@@ -9,6 +9,7 @@ pub mod leaderboards;
 pub mod pages;
 pub mod project;
 pub mod settings;
+pub mod timelapse;
 
 use askama::Template;
 use axum::extract::{FromRequestParts, Request, State};
@@ -43,6 +44,7 @@ pub struct Base {
     pub drip_js: &'static str,
     pub dash_js: &'static str,
     pub settings_js: &'static str,
+    pub timelapse_js: &'static str,
 }
 
 pub fn mark_rects() -> String {
@@ -80,6 +82,7 @@ impl Base {
             drip_js: url("drip.js"),
             dash_js: url("dash.js"),
             settings_js: url("settings.js"),
+            timelapse_js: url("timelapse.js"),
         }
     }
 }

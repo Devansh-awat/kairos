@@ -74,3 +74,31 @@ async fn frame_events_are_kept_and_change_no_time() {
     assert_eq!(day_seconds(&app, uid).await, before);
     app.finish().await;
 }
+
+#[tokio::test]
+async fn old_frame_edits_past_the_rewind_allowance_are_counted_later() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    let laptop = b.pair("laptop").await;
+    let (t, old) = (now() - 600.0, now() - 20.0 * 86_400.0);
+    let waiting = "SELECT count(*) FROM devices WHERE user_id = $1 AND recount_from IS NOT NULL";
+    let mut chain = Chain::default();
+    chain.editing("ada/art", t, t + 300.0);
+    assert_eq!(upload(&app, &laptop, chain.take()).await.status, StatusCode::OK);
+    for i in 0..5 {
+        let picture = format!("{i:064x}");
+        chain.push(t + 310.0 + f64::from(i), None, Kind::FrameDeleted { picture, at: old + f64::from(i) * 60.0 });
+        let res = upload(&app, &laptop, chain.take()).await;
+        assert_eq!(res.status, StatusCode::OK, "edit {i} isn't held up: {}", res.body);
+        assert_eq!(app.count(waiting, uid).await, i64::from(i >= 3), "the first three spend the allowance");
+    }
+    chain.push(old, Some("ada/art"), Kind::Focus { class: kairos_core::event::Class::Editor, app: None, testing: None });
+    assert_eq!(upload(&app, &laptop, chain.take()).await.status, StatusCode::TOO_MANY_REQUESTS, "other old events still wait");
+
+    assert_eq!(kairos_server::credit::recount_later(&app.st).await.unwrap(), 1);
+    assert_eq!(app.count(waiting, uid).await, 0);
+    assert_eq!(kairos_server::credit::recount_later(&app.st).await.unwrap(), 0);
+    app.finish().await;
+}

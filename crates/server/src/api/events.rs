@@ -163,9 +163,18 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         .filter(|(_, r)| matches!(r.kind.as_str(), "frame_deleted" | "frame_project"))
         .filter_map(|(v, r)| v.get("at").and_then(Value::as_f64).filter(|a| a.is_finite()).map(|a| a.clamp(r.ts - FRAME_REACH, r.ts)))
         .fold(lo, f64::min);
-    if from < last_ts.unwrap_or(hi) - REWIND_SECS {
-        limits::check(&st, Bucket::Rewind, &dev.id.to_string())?;
-    }
+    // Past the allowance, frame edits alone don't hold up the upload (and every event behind them): the background job
+    // counts those days again instead.
+    let edge = last_ts.unwrap_or(hi) - REWIND_SECS;
+    let mut later = None;
+    let from = match (from < edge).then(|| limits::check(&st, Bucket::Rewind, &dev.id.to_string())) {
+        Some(Err(_)) if lo >= edge => {
+            later = Some(from);
+            lo
+        }
+        Some(Err(e)) => return Err(e),
+        _ => from,
+    };
 
     let n = rows.len() as i64;
     let seqs: Vec<i64> = (count + 1..=count + n).collect();
@@ -266,6 +275,9 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     phases.mark("side_tables");
 
     credit::recompute_device(&tx, dev.id, dev.user_id, from, hi).await?;
+    if let Some(at) = later {
+        tx.execute("UPDATE devices SET recount_from = LEAST(COALESCE(recount_from, $2), $2) WHERE id = $1", &[&dev.id, &at]).await?;
+    }
     phases.mark("credit");
     let moves: Vec<(String, String, f64)> = up
         .events

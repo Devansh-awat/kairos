@@ -232,6 +232,39 @@ async fn unsettled(tx: &Transaction<'_>, device_id: i64, from: f64) -> Result<(f
     Ok(unsettled_labels(&events, from))
 }
 
+/// Counts again the devices whose frame edits reached past their rewind allowance (`devices.recount_from`), locked the
+/// way an upload locks its device. One that fails is left for the next run without holding up the rest.
+pub async fn recount_later(st: &crate::St) -> Result<usize> {
+    let mut after = 0i64;
+    let mut done = 0;
+    loop {
+        let next = st.pool.get().await?.query_opt("SELECT id FROM devices WHERE recount_from IS NOT NULL AND id > $1 ORDER BY id LIMIT 1", &[&after]).await?;
+        let Some(row) = next else { return Ok(done) };
+        after = row.get(0);
+        match recount(&st.pool, after).await {
+            Ok(Some(user_id)) => {
+                done += 1;
+                crate::live::publish(st, user_id);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(device_id = after, error = format!("{e:#}"), "recount failed"),
+        }
+    }
+}
+
+async fn recount(pool: &deadpool_postgres::Pool, id: i64) -> Result<Option<i64>> {
+    let mut c = pool.get().await?;
+    let tx = c.transaction().await?;
+    let Some(r) = tx.query_opt("SELECT user_id, recount_from, last_event_ts FROM devices WHERE id = $1 AND recount_from IS NOT NULL FOR NO KEY UPDATE", &[&id]).await? else {
+        return Ok(None);
+    };
+    let (user_id, from, last): (i64, f64, Option<f64>) = (r.get(0), r.get(1), r.get(2));
+    recompute_device(&tx, id, user_id, from, last.unwrap_or(from).max(from)).await?;
+    tx.execute("UPDATE devices SET recount_from = NULL WHERE id = $1", &[&id]).await?;
+    tx.commit().await?;
+    Ok(Some(user_id))
+}
+
 pub async fn lock_user(tx: &Transaction<'_>, user_id: i64) -> Result<Tz> {
     let tz: String = tx.query_one("SELECT timezone FROM users WHERE id = $1 FOR NO KEY UPDATE", &[&user_id]).await?.get(0);
     Ok(tz.parse().unwrap_or(chrono_tz::UTC))

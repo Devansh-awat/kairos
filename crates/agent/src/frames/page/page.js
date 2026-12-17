@@ -125,7 +125,7 @@ function heat() {
 $("showheat").addEventListener("change", heat);
 $("close").addEventListener("click", () => $("viewer").close());
 $("delete").addEventListener("click", async () => {
-  if (!open || !confirm("Delete this picture? The time it covers goes too.")) return;
+  if (!open || !confirm("Delete this picture?")) return;
   try {
     await call("delete", { day: shown.day, picture: open.picture });
     $("viewer").close();

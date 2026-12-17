@@ -800,6 +800,20 @@ fn v15_deleting_a_frame_takes_its_time_and_putting_it_in_a_project_moves_it() {
     assert_eq!(total_credit_secs(&c), 30.0);
 }
 
+#[test]
+fn v15_a_deleted_frame_between_two_kept_ones_is_bridged() {
+    let mut events = making(&[
+        frame(30.0, Some("o/art"), "a", Some(30.0), Some(0.2)),
+        frame(60.0, Some("o/art"), "b", Some(30.0), Some(0.2)),
+        frame(90.0, Some("o/art"), "c", Some(30.0), Some(0.2)),
+    ]);
+    events.push(ev(400.0, None, Kind::FrameDeleted { picture: "b".into(), at: 60.0 }));
+    let c = credit_v15(&events);
+    assert_eq!(secs_by(&c, CreditClass::Making, Some("o/art")), 60.0);
+    assert_eq!(secs_in(&c, CreditClass::Bridge, 30.0, 60.0), 30.0, "the gap is a short pause between kept work");
+    assert_eq!(total_credit_secs(&c), 90.0);
+}
+
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
     credits.iter().filter(|c| c.class == class).map(|c| (c.end.min(hi) - c.start.max(lo)).max(0.0)).sum()
 }

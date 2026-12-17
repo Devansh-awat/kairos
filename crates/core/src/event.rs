@@ -395,7 +395,7 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pointer: Option<Pointer>,
     },
-    /// The person deleted `picture`, taken at `at`: it and the time it covers are gone.
+    /// The person deleted `picture`, taken at `at`: it and its making time are gone.
     FrameDeleted {
         picture: String,
         at: f64,

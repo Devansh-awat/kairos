@@ -131,10 +131,13 @@ fn opencode<P: Procs>(p: &P, pid: u32) -> Option<OpenCode> {
     if node && !args.iter().take(3).any(|a| a.replace('\\', "/").contains("/opencode-ai/")) {
         return None;
     }
-    match args.iter().skip(1).take(3).find(|a| matches!(a.as_str(), "--service" | "serve" | "web" | "acp" | "run")) {
-        Some(a) if a == "--service" => Some(OpenCode::Service),
-        Some(_) => Some(OpenCode::Other),
-        None => Some(OpenCode::Tui),
+    let flags = || args.iter().skip(1).take(3);
+    if flags().any(|a| a == "--service") {
+        Some(OpenCode::Service)
+    } else if flags().any(|a| matches!(a.as_str(), "serve" | "web" | "acp" | "run")) {
+        Some(OpenCode::Other)
+    } else {
+        Some(OpenCode::Tui)
     }
 }
 
@@ -760,9 +763,13 @@ mod tests {
         let moved = |_| Some(PathBuf::from("/w/p"));
         let one = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "opencode"), (13, 12, "opencode")])
             .args(12, &["opencode"])
-            .args(13, &["opencode", "--service"]);
+            .args(13, &["opencode", "serve", "--service"]);
         assert_eq!(moved_tui_folder(&one, 12, |tui| (tui == 12).then(|| PathBuf::from("/w/p"))), moved(0));
         assert_eq!(moved_tui_folder(&one, 13, moved), None, "the server isn't a TUI");
+        let left = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "opencode"), (30, 1, "opencode")])
+            .args(12, &["opencode"])
+            .args(30, &["opencode", "serve", "--service"]);
+        assert_eq!(moved_tui_folder(&left, 12, |tui| (tui == 12).then(|| PathBuf::from("/w/p"))), moved(0), "a server an earlier TUI left running");
         let two = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "opencode"), (20, 1, "kitty"), (21, 20, "zsh"), (22, 21, "opencode")])
             .args(12, &["opencode"])
             .args(22, &["opencode"]);
@@ -772,7 +779,7 @@ mod tests {
         let npm = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "node"), (13, 12, "opencode.exe"), (14, 13, "opencode.exe")])
             .args(12, &["node", r"C:\Users\a\AppData\Roaming\npm\node_modules\opencode-ai\bin\opencode"])
             .args(13, &["opencode"])
-            .args(14, &["opencode", "--service"]);
+            .args(14, &["opencode", "serve", "--service"]);
         for agent in [12, 13] {
             assert_eq!(moved_tui_folder(&npm, agent, |tui| (tui == 12).then(|| PathBuf::from("/w/p"))), moved(0), "npm's node script and the binary it starts are one TUI");
         }

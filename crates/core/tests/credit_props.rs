@@ -1028,3 +1028,43 @@ fn credit_v14_never_panics_or_hangs() {
         }
     }
 }
+
+// Only an agent terminal that shows no project fits more in credit_v16, so with none of them it is credit_v15.
+#[test]
+fn credit_v16_is_credit_v15_when_every_agent_terminal_shows_a_project() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, FULL] {
+        let r = run_cases("v16_is_v15", 300, 400, p, |ev, _| {
+            let mut ev = ev.to_vec();
+            for e in &mut ev {
+                if matches!(e.kind, Kind::Focus { class: Class::AgentTerminal, .. }) && e.project.is_none() {
+                    e.project = Some("o/elsewhere".into());
+                }
+            }
+            let (old, new) = (run(&ev, Rule::V15)?, run(&ev, Rule::V16)?);
+            if old != new {
+                return Err(format!("credit_v16 {} credits, credit_v15 {}", new.len(), old.len()));
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}
+
+#[test]
+fn credit_v16_never_panics_or_hangs() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, Profile { hostile: true, wild: true, ..PARENT }] {
+        let r = run_cases("v16_never_panics", 300, 400, p, |ev, _| {
+            for c in run(ev, Rule::V16)? {
+                if !(c.start.is_finite() && c.end > c.start) {
+                    return Err(format!("bad credit {c:?}"));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}

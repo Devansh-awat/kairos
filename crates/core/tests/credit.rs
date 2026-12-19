@@ -1,7 +1,7 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
-    V6Params, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    V6Params, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
 use kairos_core::project::{normalize_remote, origin_url};
@@ -744,10 +744,140 @@ fn pinned_v15_events() -> Vec<Event> {
 }
 
 #[test]
-fn stored_credit_is_pinned_to_the_revision() {
+fn credit_v15_stays_what_revision_15_stored() {
     let events = pinned_v15_events();
+    let out = format!("{:?}{:?}", Rule::V15.apply(&events), agent_turns(&events));
+    assert_eq!(blake3::hash(out.as_bytes()).to_hex().to_string(), "959e2842edb330def0f18afc10fd08ca30c18e72cb77896705cc38be86cae721", "{out}");
+}
+
+// pinned_v15_events plus what only v16 reads: a prompt for o/r typed in an agent terminal that shows no project.
+fn pinned_v16_events() -> Vec<Event> {
+    let mut events = pinned_v15_events();
+    events.extend(in_an_agent_terminal(14000.0, None, 100));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+#[test]
+fn stored_credit_is_pinned_to_the_revision() {
+    let events = pinned_v16_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (15, "959e2842edb330def0f18afc10fd08ca30c18e72cb77896705cc38be86cae721".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (16, "6aaa8dc5f74aa2829110d8d3b95e4b001dd697a4ab6c9b9d1f7432ea48fb5774".to_string()), "{out}");
+}
+
+// An agent terminal in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a 35
+// word prompt for o/r whose log names no app, and a 230 word reply 100 s later read in the terminal.
+fn in_an_agent_terminal(t0: f64, shows: Option<&str>, typing: u32) -> Vec<Event> {
+    let mut events = vec![focus(t0, Class::AgentTerminal, shows)];
+    let inputs = active(t0, typing);
+    events.extend((1..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
+    events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }));
+    events.push(reply_of(t0 + 200.0, "cli", Some("o/r"), 230));
+    events
+}
+
+fn typed_and_read(c: &[Credit]) -> (f64, f64) {
+    (secs_by(c, CreditClass::Typing, Some("o/r")), secs_by(c, CreditClass::Reading, Some("o/r")))
+}
+
+#[test]
+fn v16_a_prompt_typed_in_an_agent_terminal_that_shows_no_project_fits_it() {
+    let events = in_an_agent_terminal(0.0, None, 100);
+    assert_eq!(typed_and_read(&credit_v15(&events)), (0.0, 0.0));
+    let v16 = credit_v16(&events);
+    assert_eq!(typed_and_read(&v16), (60.0, 180.0), "35 words at 35 wpm; 230 words at 230 wpm and 120 s to think");
+    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 16));
+    assert_eq!(Rule::V16.apply(&events), v16);
+}
+
+#[test]
+fn v16_needs_an_agent_terminal_with_no_project_in_front_with_input_just_before_the_prompt() {
+    let nothing = |events: &[Event], why: &str| {
+        assert_eq!(typed_and_read(&credit_v16(events)), (0.0, 0.0), "{why}");
+        assert_eq!(credit_v16(events), credit_v15(events), "{why}");
+    };
+    nothing(&in_an_agent_terminal(0.0, Some("x/y"), 100), "the terminal shows another project");
+    nothing(&in_an_agent_terminal(0.0, None, 90), "no input in the 5 s before: sent from elsewhere");
+    let mut plain = in_an_agent_terminal(0.0, None, 100);
+    plain[0] = focus(0.0, Class::Terminal, None);
+    nothing(&plain, "not an agent terminal");
+    let mut app = in_an_agent_terminal(0.0, None, 100);
+    if let Kind::Prompt { via, .. } = &mut app[11].kind {
+        *via = Some(App::CodexApp);
+    }
+    nothing(&app, "its log says it was typed in an app");
+}
+
+#[test]
+fn v16_a_terminal_showing_the_prompts_project_still_fits_the_same_way() {
+    let events = in_an_agent_terminal(0.0, Some("o/r"), 100);
+    assert_eq!(credit_v16(&events), credit_v15(&events));
+    assert_eq!(typed_and_read(&credit_v16(&events)), (60.0, 180.0));
+}
+
+#[test]
+fn v16_an_answer_in_a_session_typed_in_the_terminal_fits_it() {
+    let mut events = in_an_agent_terminal(0.0, None, 100);
+    events.push(ev(530.0, Some("o/r"), Kind::Answered { session: "cli".into(), asked: 500.0, why: Ask::Question, shown_words: 46, answer_words: 0 }));
+    let answer = |c: &[Credit]| secs_in(c, CreditClass::Reading, 500.0, 530.0);
+    assert_eq!(answer(&credit_v15(&events)), 0.0);
+    assert_eq!(answer(&credit_v16(&events)), 30.0);
+}
+
+#[test]
+fn v16_checks_the_seconds_before_a_queued_prompt_was_sent() {
+    let queued = |sent: f64| {
+        let mut events = in_an_agent_terminal(0.0, None, 100);
+        events.retain(|e| !matches!(e.kind, Kind::Prompt { .. } | Kind::ReplyDone { .. }));
+        events.push(ev(300.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: Some(sent) }));
+        events.push(reply_of(400.0, "cli", Some("o/r"), 230));
+        events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        typed_and_read(&credit_v16(&events))
+    };
+    assert_eq!(queued(100.0), (60.0, 180.0), "typed in the terminal, delivered 200 s later");
+    assert_eq!(queued(250.0), (0.0, 0.0), "no input in the 5 s before it was sent");
+}
+
+#[test]
+fn v16_a_reply_whose_project_the_terminal_fits_is_read_first() {
+    let mut events = in_an_agent_terminal(0.0, None, 100);
+    events.push(reply_of(200.0, "home", None, 230));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let c = credit_v16(&events);
+    assert_eq!(secs_in(&c, CreditClass::Reading, 200.0, 380.0), 180.0);
+    assert_eq!(c.iter().filter(|c| c.class == CreditClass::Reading && c.start < 380.0).map(|c| c.project.clone()).collect::<Vec<_>>(), vec![None]);
+    assert_eq!(secs_by(&c, CreditClass::Reading, Some("o/r")), 180.0, "then the one typed there");
+}
+
+#[test]
+fn v16_a_reply_fits_the_terminal_only_within_an_hour_of_its_prompt() {
+    let late = |reply: f64| {
+        let mut events = in_an_agent_terminal(0.0, None, 100);
+        events.retain(|e| !matches!(e.kind, Kind::ReplyDone { .. }));
+        events.extend((11..=80).map(|m| present(60.0 * f64::from(m))));
+        events.push(reply_of(reply, "cli", Some("o/r"), 230));
+        events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        secs_by(&credit_v16(&events), CreditClass::Reading, Some("o/r"))
+    };
+    assert_eq!(late(100.0 + HERE_CARRY_SECS), 180.0);
+    assert_eq!(late(101.0 + HERE_CARRY_SECS), 0.0);
+}
+
+#[test]
+fn v16_a_later_prompt_sent_from_elsewhere_ends_the_fit() {
+    let mut events = in_an_agent_terminal(0.0, None, 100);
+    events.push(ev(400.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }));
+    events.push(reply_of(500.0, "cli", Some("o/r"), 230));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let c = credit_v16(&events);
+    assert_eq!(secs_in(&c, CreditClass::Reading, 200.0, 400.0), 180.0);
+    assert_eq!(secs_in(&c, CreditClass::Reading, 400.0, 1000.0), 0.0);
+}
+
+#[test]
+fn v16_is_v15_on_the_pinned_events() {
+    let events = pinned_v15_events();
+    assert_eq!(credit_v16(&events), credit_v15(&events));
 }
 
 fn frame(ts: f64, project: Option<&str>, picture: &str, front: Option<f64>, change: Option<f64>) -> Event {
@@ -769,7 +899,7 @@ fn v15_a_kept_frame_earns_the_making_time_it_covers() {
     let new = credit_v15(&events);
     assert_eq!(secs_by(&new, CreditClass::Making, Some("o/art")), 60.0, "the frame where nothing changed earns nothing");
     assert_eq!(total_credit_secs(&credit_v14(&events)), 0.0, "v14 gives a making app nothing");
-    assert_eq!((Rule::parse("v15"), Rule::V15.name(), REVISION), (Some(Rule::V15), "credit_v15", 15));
+    assert_eq!((Rule::parse("v15"), Rule::V15.name()), (Some(Rule::V15), "credit_v15"));
     assert_eq!(Rule::V15.apply(&events), new);
     assert_eq!(CreditClass::Making.as_str(), "making");
 }
@@ -837,7 +967,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V15);
+    assert_eq!(Rule::CURRENT, Rule::V16);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));

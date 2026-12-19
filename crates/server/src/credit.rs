@@ -1039,12 +1039,16 @@ mod tests {
 
     #[test]
     fn the_rule_stays_inside_what_the_server_loads() {
-        use kairos_core::credit::{BRIDGE_MAX_SECS, EDITOR_PROJECT_SECS, HEARTBEAT_LAG_SECS};
+        use kairos_core::credit::{BRIDGE_MAX_SECS, EDITOR_PROJECT_SECS, HEARTBEAT_LAG_SECS, HERE_CARRY_SECS, TYPED_HERE_SECS};
         use kairos_core::event::INPUT_WINDOW_SECS;
         let v6 = kairos_core::credit::V6Params::default();
         let read = v6.read_expiry_secs + BRIDGE_MAX_SECS;
         assert!(read <= CONTEXT, "a reply can be read {} s after it finished and bridged {BRIDGE_MAX_SECS} s on, the server loads {CONTEXT} s", v6.read_expiry_secs);
         assert!(2.0 * BRIDGE_MAX_SECS <= CONTEXT, "a gap's anchor reads input {BRIDGE_MAX_SECS} s before it, the server loads {CONTEXT} s");
+        // credit_v16: a reply read and bridged at the cut fits the window its session's prompt was typed in, HERE_CARRY before
+        // the reply, which is checked TYPED_HERE before the prompt was sent, up to lookback before it came.
+        let here = HERE_CARRY_SECS + v6.lookback_secs + TYPED_HERE_SECS + read;
+        assert!(here <= CONTEXT.max(TURN_MAX_SECS), "a reply at the cut reads input up to {here} s before it, the server loads presents {} s", CONTEXT.max(TURN_MAX_SECS));
         // Whatever a new event changes, a bridge can carry up to BRIDGE_MAX further back.
         for (name, secs) in [
             ("lookback_secs", v6.lookback_secs),

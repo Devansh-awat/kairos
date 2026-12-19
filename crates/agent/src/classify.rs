@@ -558,12 +558,26 @@ fn wsl_folder<P: Procs>(p: &P, desc: &[(u32, usize)], title: &str) -> Option<Pat
     wsl::own_host(&root, host).then(|| windows_path(&root, &folder)).flatten().filter(|f| f.is_dir())
 }
 
+/// The agent CLI the person started, above the helpers it starts as its own children in folders of their own (Codex's
+/// app-server daemon on Windows runs in Codex's home): climbs while the parent is an agent CLI too. An agent started
+/// from a shell under another agent has that shell as its parent, so it keeps its own folder.
+fn started_agent<P: Procs>(p: &P, desc: &[(u32, usize)], mut agent: u32) -> u32 {
+    for _ in 0..desc.len() {
+        match p.tree().parent(agent) {
+            Some(up) if desc.iter().any(|&(c, _)| c == up) && is_agent_cli(p, up) => agent = up,
+            _ => break,
+        }
+    }
+    agent
+}
+
 fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &Guard) -> (Class, Option<Project>) {
     let titled_agent = P::TITLE_HINTS && is_agent_title(title);
     let mut desc = terminal_tree(p, pid, console);
     desc.retain(|(c, _)| !is_console_host(&p.name(*c)));
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
+        let a = started_agent(p, &desc, a);
         let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
         return (Class::AgentTerminal, project);
     }
@@ -887,6 +901,35 @@ mod tests {
         let Classified { class, project, .. } = classify_with(&f, 10, "", "");
         assert_eq!(class, Class::AgentTerminal);
         assert_eq!(project.unwrap().root, dir);
+    }
+
+    #[test]
+    fn the_codex_daemon_under_the_cli_does_not_move_the_project() {
+        let dir = repo("codex");
+        let workdir = scratch().join(format!("kairos-classify-codex-home-{}", std::process::id())).join("app-server-daemon").join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let codex_js = "C:\\Users\\a\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
+        let f = Fake::new(&[(10, 1, "WindowsTerminal.exe"), (11, 10, "OpenConsole.exe"), (12, 10, "pwsh.exe"), (13, 12, "node.exe"), (14, 13, "codex.exe"), (15, 14, "codex.exe")])
+            .cwd(13, &dir)
+            .args(13, &["node.exe", codex_js])
+            .cwd(14, &dir)
+            .args(14, &["codex.exe"])
+            .cwd(15, &workdir)
+            .args(15, &["codex.exe", "app-server", "--listen", "unix://", "--managed-daemon"]);
+        let Classified { class, project, .. } = classify_with(&f, 10, "", "");
+        assert_eq!(class, Class::AgentTerminal);
+        assert_eq!(project.unwrap().root, dir);
+    }
+
+    #[test]
+    fn an_agent_started_from_a_shell_under_another_agent_keeps_its_folder() {
+        let (outer, inner) = (repo("outer-agent"), repo("inner-agent"));
+        let f = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "claude"), (13, 12, "bash"), (14, 13, "codex")])
+            .cwd(12, &outer)
+            .args(12, &["claude"])
+            .cwd(14, &inner)
+            .args(14, &["codex"]);
+        assert_eq!(classify_with(&f, 10, "", "").project.unwrap().root, inner);
     }
 
     #[test]

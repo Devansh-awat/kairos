@@ -119,26 +119,32 @@ fn titled_folder(root: &Path, title: &str) -> Option<PathBuf> {
     let db = root.join("conversation_summaries.db");
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     c.busy_timeout(Duration::ZERO).ok()?;
-    // Either part may contain " - ". Don't choose between two possible splits or two folders.
+    // Either part may contain " - ", and a title can repeat in other projects. Only one local folder may complete the title.
     let mut stmt = c.prepare(
         "SELECT DISTINCT title, workspace_uris FROM conversation_summaries
-         WHERE title <> '' AND substr(?1, 1, length(title) + 3) = title || ' - ' LIMIT 2"
+         WHERE title <> '' AND substr(?1, 1, length(title) + 3) = title || ' - '"
     ).ok()?;
     let mut rows = stmt.query([body]).ok()?;
-    let row = rows.next().ok()??;
-    let topic: String = row.get(0).ok()?;
-    let uris: String = row.get(1).ok()?;
-    if rows.next().ok()?.is_some() {
-        return None;
+    let mut found: Option<PathBuf> = None;
+    while let Some(row) = rows.next().ok()? {
+        let topic: String = row.get(0).ok()?;
+        let uris: String = row.get(1).ok()?;
+        let name = body.strip_prefix(&topic)?.strip_prefix(" - ")?;
+        let uris: Vec<String> = serde_json::from_str(&uris).ok()?;
+        if !uris.iter().any(|u| uri_path(u).is_none_or(|p| p.file_name().is_some_and(|n| n == name))) {
+            continue;
+        }
+        let [uri] = uris.as_slice() else { return None };
+        if !uri.starts_with("file:///") || uri.starts_with("file:////") {
+            return None;
+        }
+        let folder = uri_path(uri)?;
+        if found.as_ref().is_some_and(|f| *f != folder) {
+            return None;
+        }
+        found = Some(folder);
     }
-    let uris: Vec<String> = serde_json::from_str(&uris).ok()?;
-    let [uri] = uris.as_slice() else { return None };
-    if !uri.starts_with("file:///") || uri.starts_with("file:////") {
-        return None;
-    }
-    let folder = uri_path(uri)?;
-    let name = body.strip_prefix(&topic)?.strip_prefix(" - ")?;
-    (folder.file_name()? == name).then_some(folder)
+    found
 }
 
 fn spawned(root: &Path, id: &str) -> bool {
@@ -872,7 +878,11 @@ mod tests {
              ('a', '[\"file:///home/test/b%20-%20c\"]'),
              ('two', '[\"file:///home/test/project\",\"file:///home/test/other\"]'),
              ('remote', '[\"file://host/share/project\"]'),
-             ('win', '[\"file:///C%3A/src/project\"]');"
+             ('win', '[\"file:///C%3A/src/project\"]'),
+             ('Fix', '[\"file:///home/test/alpha\"]'),
+             ('Fix', '[\"file:///home/test/beta\"]'),
+             ('web', '[\"vscode-remote://ssh-remote/srv/site\"]'),
+             ('web', '[\"file:///home/test/site\"]');"
         ).unwrap();
         let folder = |title| titled_folder(dir.path(), title);
         assert_eq!(folder("ok - a b - Antigravity"), Some(PathBuf::from("/home/test/a b")));
@@ -880,6 +890,8 @@ mod tests {
         db.execute("INSERT INTO conversation_summaries VALUES ('a - b', '[\"file:///other/c\"]')", []).unwrap();
         assert_eq!(folder("a - b - c - Antigravity"), None);
         assert_eq!(folder("win - project - Antigravity"), Some(PathBuf::from("C:/src/project")));
+        assert_eq!(folder("Fix - beta - Antigravity"), Some(PathBuf::from("/home/test/beta")));
+        assert_eq!(folder("web - site - Antigravity"), None, "the remote window may be the one in front");
         for title in ["Antigravity", "ok - my project - Antig...", "ok - other - Antigravity", "two - project - Antigravity", "remote - project - Antigravity"] {
             assert_eq!(folder(title), None, "{title}");
         }

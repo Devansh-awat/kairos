@@ -48,7 +48,12 @@ fn foreground((pid, window): (u32, u64)) -> Foreground {
 fn focus(out: Sender<Option<Foreground>>) {
     let mut seen = None;
     loop {
-        let front = front::front_window();
+        let front = front::front_window(|pid| {
+            use crate::classify::Procs;
+            let snap = procs::LibProc::scan();
+            let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
+            crate::classify::is_terminal_window(&snap, pid, &snap.name(pid), &wclass)
+        });
         if front != seen {
             seen = front;
             if out.send(front.map(foreground)).is_err() {

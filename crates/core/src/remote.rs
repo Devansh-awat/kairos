@@ -8,12 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The variable `kairos ssh` and `kairos mosh` give a session, which names it on both machines.
 pub const LINK: &str = "KAIROS_LINK";
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Remote {
     pub name: String,
     /// What `ssh` is given to reach the machine: a host from ~/.ssh/config or user@host.
@@ -26,6 +26,16 @@ pub struct Remote {
 
 pub fn load() -> Vec<Remote> {
     load_from(&crate::paths::data_dir().join("remotes.json"))
+}
+
+/// Puts `r` in remotes.json in place of one with its name.
+pub fn save(r: Remote) -> anyhow::Result<()> {
+    let file = crate::paths::data_dir().join("remotes.json");
+    let mut all = load_from(&file);
+    all.retain(|o| o.name != r.name);
+    all.push(r);
+    std::fs::write(&file, serde_json::to_string_pretty(&all)? + "\n")?;
+    Ok(())
 }
 
 fn load_from(file: &Path) -> Vec<Remote> {

@@ -64,12 +64,9 @@ Kairos is built by privacy nerds, so we care a lot about keeping your stuff on y
 
 ## Working on another machine over ssh or mosh
 
-Agents running on a server you reach from a terminal on this computer count too. This computer still decides when you're working (the window in front, your keyboard and mouse); it asks the server which programs the session runs, and reads the agents' logs through the server's home folder mounted here.
+Agents running on a Linux server you reach from a terminal on this computer count too, in tmux or not. This computer still decides when you're working (the window in front, your keyboard and mouse); it asks the server which programs the session runs, and reads the agents' logs through the server's home folder, mounted here read-only with rclone.
 
-1. Mount the server's home folder, for example with `rclone nfsmount :sftp:/home/ada ~/mnt/box --sftp-ssh "ssh box" --daemon`, or with sshfs.
-2. List the server in `remotes.json` in Kairos's data folder: `[{"name": "box", "ssh": "box", "home": "/home/ada", "mount": "/Users/ada/mnt/box"}]`, then restart kairosd (`kairos start`).
-3. Start sessions with `kairos ssh box` or `kairos mosh box` (`alias ssh='kairos ssh'` works). The server needs no setup: the session's name goes in as the start of the command it runs.
-4. If Kairos also runs on the server, stop it there, or the same turns are counted from both devices.
+The installer offers this for the hosts in your `~/.ssh/config`; later, run `kairos remote add HOST` (needs `rclone` and a key that signs in without a password prompt). It mounts the home at every login, lists the server in `remotes.json`, offers to stop Kairos on the server (it would count the same agent time again) and to alias `ssh` and `mosh` to `kairos ssh` and `kairos mosh`, which start sessions this computer can recognise. The server needs no setup. `kairos remote remove HOST` undoes it.
 
 Nothing new leaves your computer: what the server reports is only used to class the window, like the processes kairosd looks at here.
 

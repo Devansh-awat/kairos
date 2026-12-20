@@ -307,7 +307,8 @@ fn jetbrains_dirs(ide: &JetBrains, home: &Path) -> Vec<PathBuf> {
 fn wakatime_plugins(plugins: &Path) -> Vec<PathBuf> {
     let Ok(dir) = fs::read_dir(plugins) else { return Vec::new() };
     let wakatime = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("wakatime"));
-    dir.flatten().map(|e| e.path()).filter(|p| wakatime(p)).collect()
+    let plugin = |p: &Path| p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+    dir.flatten().map(|e| e.path()).filter(|p| wakatime(p) && plugin(p)).collect()
 }
 
 fn code_fallbacks(c: &Code, home: &Path) -> Vec<PathBuf> {
@@ -531,6 +532,8 @@ mod tests {
         fs::create_dir_all(&dirs[0]).unwrap();
         fs::write(dirs[0].join("WakaTime.jar"), "").unwrap();
         fs::write(dirs[0].join("rust.jar"), "").unwrap();
+        fs::write(dirs[0].join("WakaTime.jar.bak"), "").unwrap();
+        fs::write(dirs[0].join("wakatime.log"), "").unwrap();
         assert_eq!(wakatime_plugins(&dirs[0]), vec![dirs[0].join("WakaTime.jar")]);
     }
 

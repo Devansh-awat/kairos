@@ -226,14 +226,15 @@ fn restart_daemon() {
     }
 }
 
-/// Mounts the server's home read-only, from now on and at every login.
+/// Mounts the server's home read-only, from now on and at every login. ssh gets its own connection (a shared one from the
+/// person's config can go stale and hang the mount), and a dead one fails in about 30 s instead of rclone's 5 minutes.
 #[cfg(target_os = "macos")]
 fn mount(host: &str, home: &str, at: &std::path::Path) -> Result<()> {
     let rclone = which("rclone").expect("checked");
     let label = format!("dev.obayy.kairos.mount.{host}");
     let file = dirs::home_dir().context("no home folder")?.join(format!("Library/LaunchAgents/{label}.plist"));
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
-    let args = [rclone.display().to_string(), "nfsmount".into(), format!(":sftp:{home}"), at.display().to_string(), "--sftp-ssh".into(), format!("ssh -o ServerAliveInterval=15 {host}"), "--dir-cache-time".into(), "3s".into(), "--read-only".into()];
+    let args = [rclone.display().to_string(), "nfsmount".into(), format!(":sftp:{home}"), at.display().to_string(), "--sftp-ssh".into(), format!("ssh -o ControlPath=none -o ServerAliveInterval=10 -o ServerAliveCountMax=3 {host}"), "--dir-cache-time".into(), "3s".into(), "--timeout".into(), "30s".into(), "--contimeout".into(), "15s".into(), "--read-only".into()];
     let args: String = args.iter().map(|a| format!("<string>{}</string>", esc(a))).collect();
     std::fs::write(&file, format!(r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -265,8 +266,8 @@ fn mount(host: &str, home: &str, at: &std::path::Path) -> Result<()> {
     let dir = dirs::config_dir().context("no config folder")?.join("systemd/user");
     std::fs::create_dir_all(&dir)?;
     let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    std::fs::write(dir.join(&unit), format!("[Unit]\nDescription=Kairos: {host}'s home, for its agents' logs\n\n[Service]\nExecStart={} mount :sftp:{} {} --sftp-ssh {} --dir-cache-time 3s --read-only\nRestart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
-        q(&rclone.display().to_string()), q(home), q(&at.display().to_string()), q(&format!("ssh -o ServerAliveInterval=15 {host}"))))?;
+    std::fs::write(dir.join(&unit), format!("[Unit]\nDescription=Kairos: {host}'s home, for its agents' logs\n\n[Service]\nExecStart={} mount :sftp:{} {} --sftp-ssh {} --dir-cache-time 3s --timeout 30s --contimeout 15s --read-only\nRestart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
+        q(&rclone.display().to_string()), q(home), q(&at.display().to_string()), q(&format!("ssh -o ControlPath=none -o ServerAliveInterval=10 -o ServerAliveCountMax=3 {host}"))))?;
     if !std::process::Command::new("systemctl").args(["--user", "enable", "--now", &unit]).status()?.success() {
         bail!("systemd couldn't start the mount");
     }

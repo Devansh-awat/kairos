@@ -9,6 +9,7 @@ mod hook;
 mod install;
 mod labels;
 mod pwsh;
+mod remote;
 mod report;
 mod update;
 mod wakatime;
@@ -118,23 +119,8 @@ fn run() -> Result<ExitCode> {
             hook::print_snippet();
             return Ok(ExitCode::SUCCESS);
         }
-        // A session on a machine in remotes.json, named by a link both machines can see (kairos_core::remote).
         #[cfg(unix)]
-        Some(cmd @ ("ssh" | "mosh")) => {
-            use kairos_core::remote::{new_link, LINK};
-            use std::os::unix::process::CommandExt;
-            let link = new_link();
-            let mut c = std::process::Command::new(cmd);
-            c.env(LINK, &link);
-            if cmd == "ssh" {
-                // The machine's sshd needs `AcceptEnv KAIROS_LINK`.
-                c.args(["-o", &format!("SendEnv={LINK}")]);
-            } else {
-                c.arg(format!("--server=env {LINK}={link} mosh-server"));
-            }
-            let err = c.args(&raw[1..]).exec();
-            bail!("couldn't start {cmd}: {err}");
-        }
+        Some(cmd @ ("ssh" | "mosh")) => remote::run(cmd, &raw[1..])?,
         Some("report") => {
             report::report(&raw[1..])?;
             return Ok(ExitCode::SUCCESS);

@@ -68,7 +68,7 @@ Agents running on a server you reach from a terminal on this computer count too.
 
 1. Mount the server's home folder, for example with `rclone nfsmount :sftp:/home/ada ~/mnt/box --sftp-ssh "ssh box" --daemon`, or with sshfs.
 2. List the server in `remotes.json` in Kairos's data folder: `[{"name": "box", "ssh": "box", "home": "/home/ada", "mount": "/Users/ada/mnt/box"}]`, then restart kairosd (`kairos start`).
-3. Start sessions with `kairos ssh box` or `kairos mosh box` (`alias ssh='kairos ssh'` works). For ssh, add `AcceptEnv KAIROS_LINK` to the server's sshd config.
+3. Start sessions with `kairos ssh box` or `kairos mosh box` (`alias ssh='kairos ssh'` works). The server needs no setup: the session's name goes in as the start of the command it runs.
 4. If Kairos also runs on the server, stop it there, or the same turns are counted from both devices.
 
 Nothing new leaves your computer: what the server reports is only used to class the window, like the processes kairosd looks at here.

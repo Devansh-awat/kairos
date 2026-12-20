@@ -26,16 +26,19 @@ const FRESH: Duration = Duration::from_secs(2);
 const FAILED: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(8);
 
-// Runs on the machine with the link as $1. Finds the login the link names (the process with it whose parent is sshd or
-// mosh-server, which some packages run as mosh-server.real: tmux panes can carry an old link from the server's start), then
-// prints the processes it shows, top first.
+// Runs on the machine with the link as $1. Finds the login the link names: the topmost process with it below sshd or
+// mosh-server (which some packages run as mosh-server.real). A tmux server started from the login has it too, but hangs
+// under init, so its panes don't count. Then prints the processes the login shows, top first.
 // ponytail: only tmux's default socket is asked; a client started with -L or -S shows its login's processes instead.
 const PROBE: &str = r#"
 L=$1 R=
-for e in $(grep -lzx "KAIROS_LINK=$L" /proc/[0-9]*/environ 2>/dev/null); do
-  p=${e#/proc/}; p=${p%/environ}
-  set -- $(sed 's/.*) //' /proc/$p/stat 2>/dev/null)
-  case $(cat /proc/$2/comm 2>/dev/null) in sshd*|mosh-server*) R=$p; break;; esac
+H=" $(grep -lzx "KAIROS_LINK=$L" /proc/[0-9]*/environ 2>/dev/null | tr -dc '0-9\n' | tr '\n' ' ') "
+for p in $H; do
+  q=$p
+  while q=$(sed 's/.*) [A-Z] \([0-9]*\).*/\1/' /proc/$q/stat 2>/dev/null) && [ "${q:-0}" -gt 1 ]; do
+    case $(cat /proc/$q/comm) in sshd*|mosh-server*) R=$p; break 2;; esac
+    case " $H " in *" $q "*) continue 2;; esac
+  done
 done
 [ -n "$R" ] || exit 0
 T=$(ps -e -o pid=,ppid=)

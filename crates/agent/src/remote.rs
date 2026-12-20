@@ -1,7 +1,7 @@
 //! A terminal window here that runs `kairos ssh` or `kairos mosh` shows a session on another machine (see
 //! `kairos_core::remote`). Its local process tree ends at ssh or mosh-client, so while it is in front the machine is asked,
 //! over one shared ssh connection, which programs the session runs: the login's own, or the tmux pane its tmux client
-//! shows. The answer is classed like a local terminal's processes, with folders in the mounted home.
+//! shows. The answer is classed like a local terminal's processes, with folders in the copy of the home kept here (`sync`).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -55,7 +55,7 @@ for p in $S; do
 done
 "#;
 
-/// The processes a remote session shows, with folders inside the mounted home turned into folders here.
+/// The processes a remote session shows, with folders inside the home turned into folders in the copy here.
 #[derive(Clone, Default)]
 pub struct Shown {
     tree: Tree,
@@ -142,26 +142,34 @@ pub fn shown(link: &str) -> Option<Shown> {
 }
 
 fn ask(r: &Remote, link: &str) -> Option<String> {
+    run(r, PROBE.as_bytes(), &[link], TIMEOUT).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Runs `script` with sh on the machine with `args`, and returns what it printed if it finished in time.
+fn run(r: &Remote, script: &[u8], args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     // Its own shared connection, so a look costs one round trip and doesn't depend on the person's ssh config. Socket
     // paths are capped near 104 bytes and macOS's temp folder is long, so it's in /tmp, apart for each local user (%i).
     let control = "ControlPath=/tmp/kairos-%i-%C";
     let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto", "-o", control])
-        .args(["-o", "ControlPersist=600", "--", &r.ssh, "sh", "-s", "--", link])
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ControlMaster=auto", "-o", control])
+        .args(["-o", "ControlPersist=600", "--", &r.ssh, "sh", "-s", "--"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let _ = child.stdin.take()?.write_all(PROBE.as_bytes());
+    let mut stdin = child.stdin.take()?;
+    let script = script.to_vec();
+    thread::spawn(move || stdin.write_all(&script));
     let mut out = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut text = String::new();
-        let _ = out.read_to_string(&mut text);
-        let _ = tx.send(text);
+        let mut bytes = Vec::new();
+        let _ = out.read_to_end(&mut bytes);
+        let _ = tx.send(bytes);
     });
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
@@ -176,10 +184,117 @@ fn ask(r: &Remote, link: &str) -> Option<String> {
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
 }
 
-/// Claude Code and Codex as they keep their logs in each machine's mounted home, read only while it is mounted.
+// Runs on the machine with $1, the time of the last copy, after "K=" and the size and path of each file the copy here has,
+// one a line. Prints, for each agent log written in the last two days and each repo's .git/config near the home, what the
+// copy is missing: "D<tab>from<tab>count<tab>path" and that many bytes from that offset, or, for a file the copy hasn't
+// seen that last changed before $1, "P<tab>size<tab>0<tab>path" and no bytes: what it had then was already counted (by
+// this computer, or by Kairos on the machine).
+const SYNC: &str = r#"
+cd || exit 1
+{ find .claude/projects .codex/sessions -type f -name '*.jsonl' -mtime -2 -printf '%s\t%T@\t%p\n' 2>/dev/null
+  find . -maxdepth 4 \( -name node_modules -o \( -name '.?*' ! -name .git \) \) -prune -o -path '*/.git/*' ! -name config -prune -o -path '*/.git/config' -type f -printf '%s\t%T@\t%P\n' 2>/dev/null
+} | awk -F'\t' -v C="$1" -v K="$K" '
+BEGIN { n = split(K, L, "\n"); for (i = 1; i <= n; i++) { t = index(L[i], "\t"); if (t) h[substr(L[i], t + 1)] = substr(L[i], 1, t - 1) + 0 } }
+{ f = $3; s = $1 + 0
+  if (!(f in h)) { if ($2 + 0 < C) { print "P\t" s "\t0\t" f; next }; o = 0 } else o = h[f]
+  if (o > s) o = 0
+  if (o == s) next
+  m = s - o; if (m > 4194304) m = 4194304
+  print "D\t" o "\t" m "\t" f }' |
+while IFS='	' read -r t a b f; do
+  printf '%s\t%s\t%s\t%s\n' "$t" "$a" "$b" "$f"
+  if [ "$t" = D ]; then tail -c +$((a + 1)) "$f" | head -c "$b"; fi
+done
+"#;
+
+/// Brings the copy of the machine's agent logs and repo configs at `r.mount` up to date, and says whether it could.
+/// A copy, not a network mount: a mount that stops answering hangs whatever reads it, and macOS puts up a dialog.
+fn sync(r: &Remote) -> bool {
+    let _ = std::fs::create_dir_all(&r.mount);
+    let stamp = r.mount.join(".kairos-copied");
+    let since = std::fs::metadata(&stamp).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now());
+    let since = since.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut have = Vec::new();
+    list(&r.mount, &r.mount, &mut have);
+    // In the script itself: some shells read stdin ahead, so nothing may follow the script there.
+    let mut input = b"K=$(cat <<'KAIROS_LIST'\n".to_vec();
+    for (rel, size) in &have {
+        input.extend_from_slice(format!("{size}\t{rel}\n").as_bytes());
+    }
+    input.extend_from_slice(b"KAIROS_LIST\n)\n");
+    input.extend_from_slice(SYNC.as_bytes());
+    let Some(out) = run(r, &input, &[&since.to_string()], SYNC_TIMEOUT) else { return false };
+    let started = std::time::SystemTime::now();
+    if apply(&r.mount, &out).is_err() {
+        return false;
+    }
+    let _ = std::fs::File::create(&stamp).and_then(|f| f.set_modified(started));
+    true
+}
+
+const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+const SYNC_EVERY: Duration = Duration::from_secs(3);
+
+/// Every file under `dir`, as its path from `root` and its size.
+fn list(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let (path, Ok(meta)) = (e.path(), e.metadata()) else { continue };
+        if meta.is_dir() {
+            list(root, &path, out);
+        } else if let (Ok(rel), true) = (path.strip_prefix(root), e.file_name() != ".kairos-copied") {
+            out.push((rel.to_string_lossy().into_owned(), meta.len()));
+        }
+    }
+}
+
+/// Writes what `SYNC` printed into the copy at `root`.
+fn apply(root: &std::path::Path, mut out: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Seek, SeekFrom};
+    let bad = || Error::new(ErrorKind::InvalidData, "bad copy");
+    while !out.is_empty() {
+        let end = out.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
+        let line = std::str::from_utf8(&out[..end]).map_err(|_| bad())?;
+        out = &out[end + 1..];
+        let f: Vec<&str> = line.splitn(4, '\t').collect();
+        let rel = f.last().copied().unwrap_or_default();
+        // Paths come from find in the home; nothing may lead out of the copy.
+        if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|c| c == "..") {
+            return Err(bad());
+        }
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().ok_or_else(bad)?)?;
+        match f[..] {
+            ["P", size, _, _] => {
+                let file = std::fs::File::create(&path)?;
+                file.set_len(size.parse().map_err(|_| bad())?)?;
+                // Old, so the log readers take it as read up to its end.
+                file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))?;
+            }
+            ["D", from, count, _] => {
+                let (from, count): (u64, usize) = (from.parse().map_err(|_| bad())?, count.parse().map_err(|_| bad())?);
+                let bytes = out.get(..count).ok_or_else(bad)?;
+                out = &out[count..];
+                let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path)?;
+                file.set_len(from)?;
+                file.seek(SeekFrom::Start(from))?;
+                file.write_all(bytes)?;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(())
+}
+
+/// Claude Code and Codex as they keep their logs on each machine, read from the copy kept here (see `sync`).
 pub fn readers() -> Vec<Box<dyn Source>> {
     let mut out: Vec<Box<dyn Source>> = Vec::new();
     for r in remote::load() {
+        let copy = r.clone();
+        thread::spawn(move || loop {
+            sync(&copy);
+            thread::sleep(SYNC_EVERY);
+        });
         let at = |p: &[&str]| p.iter().fold(r.mount.clone(), |d, c| d.join(c));
         let (claude, codex) = (at(&[".claude"]), at(&[".codex"]));
         let projects = claude.join("projects");
@@ -201,6 +316,27 @@ pub fn link_in_env(env: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_takes_new_bytes_old_sizes_and_nothing_outside_it() {
+        let root = std::env::temp_dir().join(format!("kairos-remote-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log = ".claude/projects/p/s.jsonl";
+        apply(&root, format!("D\t0\t4\t{log}\nab\n\nP\t100\t0\told.jsonl\n").as_bytes()).unwrap();
+        assert_eq!(std::fs::read(root.join(log)).unwrap(), b"ab\n\n");
+        let old = std::fs::metadata(root.join("old.jsonl")).unwrap();
+        assert_eq!(old.len(), 100);
+        assert!(old.modified().unwrap() < std::time::UNIX_EPOCH + Duration::from_secs(10), "taken as already read");
+        apply(&root, format!("D\t3\t3\t{log}\nxy\n").as_bytes()).unwrap();
+        assert_eq!(std::fs::read(root.join(log)).unwrap(), b"ab\nxy\n", "written from the offset it was sent from");
+        let mut have = Vec::new();
+        list(&root, &root, &mut have);
+        have.sort();
+        assert_eq!(have, [(log.to_string(), 6), ("old.jsonl".to_string(), 100)]);
+        assert!(apply(&root, b"D\t0\t1\t../x\nz").is_err());
+        assert!(apply(&root, b"D\t0\t9\ta\nshort").is_err(), "a cut-off answer isn't taken");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use crate::classify::classify_terminal_for_test;
     use kairos_core::event::Class;
 

@@ -1,10 +1,10 @@
 //! Machines the person works on over ssh or mosh, from a terminal here. Kairos can't see the processes there, so while a
 //! terminal window shows such a session it asks the machine over ssh which programs the session runs (see the agent's
-//! `remote`), and it reads the agents' logs through the machine's home mounted here (sshfs, `rclone nfsmount`), the way
-//! WSL homes are read through `\\wsl$`. Everything else (the window in front, presence) is this device's own.
+//! `remote`), and it reads the agents' logs from a copy it keeps here, the way WSL homes are read through `\\wsl$`.
+//! Everything else (the window in front, presence) is this device's own.
 //!
 //! Each machine is a line of `remotes.json` in the data folder:
-//! `[{"name": "box", "ssh": "box", "home": "/home/ada", "mount": "/Users/ada/mnt/box"}]`.
+//! `[{"name": "box", "ssh": "box", "home": "/home/ada", "mount": "<data>/remotes/box"}]`.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ pub struct Remote {
     pub ssh: String,
     /// The home folder there, where the agents keep their logs.
     pub home: String,
-    /// Where that home is mounted here.
+    /// Where the copy of that home's agent logs and repo configs is kept here.
     pub mount: PathBuf,
 }
 
@@ -43,7 +43,7 @@ fn load_from(file: &Path) -> Vec<Remote> {
 }
 
 impl Remote {
-    /// The folder here for the absolute path `there` on the machine, when it's inside the mounted home.
+    /// The folder here for the absolute path `there` on the machine, when it's inside the home.
     pub fn local(&self, there: &str) -> Option<PathBuf> {
         let rest = Path::new(there).strip_prefix(self.home.trim_end_matches('/')).ok()?;
         Some(self.mount.join(rest))

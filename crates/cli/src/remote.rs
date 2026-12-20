@@ -1,7 +1,7 @@
 //! `kairos ssh` and `kairos mosh`: a session on a machine in remotes.json, named by a link both machines can see
 //! (kairos_core::remote).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use kairos_core::remote::{new_link, LINK};
 
 /// Starts ssh or mosh with a new link in this end's environment and in the far end's login.
@@ -143,8 +143,10 @@ pub fn command(args: &[String]) -> Result<()> {
         Some((verb, names)) if verb == "add" && !names.is_empty() => add(names, true),
         Some((verb, names)) if verb == "remove" && !names.is_empty() => {
             for n in names {
-                unmount(n);
                 let mut all = kairos_core::remote::load();
+                if let Some(r) = all.iter().find(|r| &r.name == n) {
+                    let _ = std::fs::remove_dir_all(&r.mount);
+                }
                 all.retain(|r| &r.name != n);
                 std::fs::write(kairos_core::paths::data_dir().join("remotes.json"), serde_json::to_string_pretty(&all)? + "\n")?;
             }
@@ -160,9 +162,6 @@ pub fn command(args: &[String]) -> Result<()> {
 
 #[cfg(unix)]
 fn add(hosts: &[String], restart: bool) -> Result<()> {
-    if which("rclone").is_none() {
-        bail!("rclone is needed to read the agents' logs on the server; install it (brew install rclone, or your package manager)");
-    }
     let mut done = 0;
     for host in hosts {
         if !plain_host(host) {
@@ -191,9 +190,8 @@ fn add(hosts: &[String], restart: bool) -> Result<()> {
                 }
             }
         }
-        let mount = kairos_core::paths::data_dir().join("mounts").join(host);
-        std::fs::create_dir_all(&mount)?;
-        self::mount(host, home, &mount)?;
+        // kairosd keeps a copy of the agents' logs there here (see the agent's `remote::sync`).
+        let mount = kairos_core::paths::data_dir().join("remotes").join(host);
         kairos_core::remote::save(kairos_core::remote::Remote { name: host.clone(), ssh: host.clone(), home: home.into(), mount })?;
         println!("  {host} is set up.");
         done += 1;
@@ -215,10 +213,6 @@ fn add(hosts: &[String], restart: bool) -> Result<()> {
     Ok(())
 }
 
-fn which(program: &str) -> Option<std::path::PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program)).find(|p| p.is_file())
-}
-
 #[cfg(unix)]
 fn restart_daemon() {
     if let (Some(pid), Ok(dir)) = (crate::install::daemon_pid(), crate::install::install_dir()) {
@@ -226,69 +220,9 @@ fn restart_daemon() {
     }
 }
 
-/// Mounts the server's home read-only, from now on and at every login. ssh gets its own connection (a shared one from the
-/// person's config can go stale and hang the mount), and a dead one fails in about 30 s instead of rclone's 5 minutes.
-#[cfg(target_os = "macos")]
-fn mount(host: &str, home: &str, at: &std::path::Path) -> Result<()> {
-    let rclone = which("rclone").expect("checked");
-    let label = format!("dev.obayy.kairos.mount.{host}");
-    let file = dirs::home_dir().context("no home folder")?.join(format!("Library/LaunchAgents/{label}.plist"));
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
-    let args = [rclone.display().to_string(), "nfsmount".into(), format!(":sftp:{home}"), at.display().to_string(), "--sftp-ssh".into(), format!("ssh -o ControlPath=none -o ServerAliveInterval=10 -o ServerAliveCountMax=3 {host}"), "--dir-cache-time".into(), "3s".into(), "--timeout".into(), "30s".into(), "--contimeout".into(), "15s".into(), "--read-only".into()];
-    let args: String = args.iter().map(|a| format!("<string>{}</string>", esc(a))).collect();
-    std::fs::write(&file, format!(r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>{args}</array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>30</integer><key>ProcessType</key><string>Background</string></dict></plist>
-"#))?;
-    let domain = format!("gui/{}", crate::install::output("id", &["-u"]).unwrap_or_default());
-    let _ = std::process::Command::new("launchctl").args(["bootout", &format!("{domain}/{label}")]).stderr(std::process::Stdio::null()).status();
-    if !std::process::Command::new("launchctl").args(["bootstrap", &domain, &file.display().to_string()]).status()?.success() {
-        bail!("launchctl couldn't start the mount");
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn unmount(host: &str) {
-    let label = format!("dev.obayy.kairos.mount.{host}");
-    let domain = format!("gui/{}", crate::install::output("id", &["-u"]).unwrap_or_default());
-    let _ = std::process::Command::new("launchctl").args(["bootout", &format!("{domain}/{label}")]).stderr(std::process::Stdio::null()).status();
-    if let Some(h) = dirs::home_dir() {
-        let _ = std::fs::remove_file(h.join(format!("Library/LaunchAgents/{label}.plist")));
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn mount(host: &str, home: &str, at: &std::path::Path) -> Result<()> {
-    let rclone = which("rclone").expect("checked");
-    let unit = format!("kairos-mount-{host}.service");
-    let dir = dirs::config_dir().context("no config folder")?.join("systemd/user");
-    std::fs::create_dir_all(&dir)?;
-    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    std::fs::write(dir.join(&unit), format!("[Unit]\nDescription=Kairos: {host}'s home, for its agents' logs\n\n[Service]\nExecStart={} mount :sftp:{} {} --sftp-ssh {} --dir-cache-time 3s --timeout 30s --contimeout 15s --read-only\nRestart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
-        q(&rclone.display().to_string()), q(home), q(&at.display().to_string()), q(&format!("ssh -o ControlPath=none -o ServerAliveInterval=10 -o ServerAliveCountMax=3 {host}"))))?;
-    if !std::process::Command::new("systemctl").args(["--user", "enable", "--now", &unit]).status()?.success() {
-        bail!("systemd couldn't start the mount");
-    }
-    Ok(())
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn unmount(host: &str) {
-    let unit = format!("kairos-mount-{host}.service");
-    let _ = std::process::Command::new("systemctl").args(["--user", "disable", "--now", &unit]).status();
-    if let Some(d) = dirs::config_dir() {
-        let _ = std::fs::remove_file(d.join("systemd/user").join(unit));
-    }
-}
-
-/// For uninstall: takes away every mount and the aliases.
+/// For uninstall: takes away the aliases (the copies go with the data folder).
 #[cfg(unix)]
 pub fn remove_all() {
-    for r in kairos_core::remote::load() {
-        unmount(&r.name);
-    }
     let _ = crate::install::remove_line(&alias_line);
 }
 

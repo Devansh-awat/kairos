@@ -64,11 +64,11 @@ Kairos is built by privacy nerds, so we care a lot about keeping your stuff on y
 
 ## Working on another machine over ssh or mosh
 
-Agents running on a Linux server you reach from a terminal on this computer count too, in tmux or not. This computer still decides when you're working (the window in front, your keyboard and mouse); it asks the server which programs the session runs, and reads the agents' logs through the server's home folder, mounted here read-only with rclone.
+Agents running on a Linux server you reach from a terminal on this computer count too, in tmux or not. This computer still decides when you're working (the window in front, your keyboard and mouse); it asks the server which programs the session runs, and copies the new lines of the agents' logs (and each repo's `.git/config`, for project names) over ssh every few seconds. No network drive is mounted, so a server that goes away never hangs anything or puts up a dialog.
 
-The installer offers this for the hosts in your `~/.ssh/config`; later, run `kairos remote add HOST` (needs `rclone` and a key that signs in without a password prompt). It mounts the home at every login, lists the server in `remotes.json`, offers to stop Kairos on the server (it would count the same agent time again) and to alias `ssh` and `mosh` to `kairos ssh` and `kairos mosh`, which start sessions this computer can recognise. The server needs no setup. `kairos remote remove HOST` undoes it.
+The installer offers this for the hosts in your `~/.ssh/config`; later, run `kairos remote add HOST` (needs a key that signs in without a password prompt). It lists the server in `remotes.json`, offers to stop Kairos on the server (it would count the same agent time again) and to alias `ssh` and `mosh` to `kairos ssh` and `kairos mosh`, which start sessions this computer can recognise. The server needs no setup. `kairos remote remove HOST` undoes it.
 
-Nothing new leaves your computer: what the server reports is only used to class the window, like the processes kairosd looks at here.
+Nothing new leaves your computer: what the server reports is only used to class the window and read the logs, like the processes and logs kairosd reads here.
 
 ## Self-hosting
 

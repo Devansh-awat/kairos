@@ -8,7 +8,7 @@ use kairos_core::event::{App, Class, Testing};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{own_folder, project_from_files, project_of, tool_folder, Project};
 use kairos_core::sources::wsl::{distro_root, windows_path};
-use kairos_core::sources::{opencode, t3code};
+use kairos_core::sources::{antigravity, opencode, t3code};
 
 use crate::wsl::{self, Distros};
 
@@ -196,6 +196,7 @@ pub fn is_opencode_desktop(name: &str, wclass: &str) -> bool {
 const CLAUDE_DESKTOP: &[&str] = &["claude-desktop", "com.anthropic.claude", "com.anthropic.claudefordesktop"];
 // On Windows the app is ChatGPT.exe in the package OpenAI.Codex.
 const CODEX_APP: &[&str] = &["codex", "com.openai.codex", "openai.codex"];
+const ANTIGRAVITY_APP: &[&str] = &["antigravity", "antigravity-app", "com.google.antigravity"];
 
 /// Which agent app an `agent_app` window belongs to, for the ones whose logs say a prompt was typed in them.
 pub fn agent_app(name: &str, wclass: &str) -> Option<App> {
@@ -206,6 +207,8 @@ pub fn agent_app(name: &str, wclass: &str) -> Option<App> {
         Some(App::CodexApp)
     } else if is_opencode_desktop(name, &wclass) {
         Some(App::OpencodeDesktop)
+    } else if !is_editor_app(name, &wclass) && (ANTIGRAVITY_APP.contains(&name) || ANTIGRAVITY_APP.contains(&wclass.as_str())) {
+        Some(App::AntigravityApp)
     } else {
         None
     }
@@ -648,6 +651,16 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
         }
         if is_opencode_desktop(name, &wclass) {
             return (Class::AgentApp, opencode::desktop_folder(&opencode::desktop_dirs()).and_then(|f| g.project(&f)));
+        }
+        if agent_app(name, &wclass) == Some(App::AntigravityApp) {
+            if let Some(folder) = antigravity::desktop_folder(title) {
+                return (Class::AgentApp, g.project(&folder));
+            }
+            // The launch folder can still rule out an excluded window. It doesn't identify the open chat.
+            if !g.ex.roots.is_empty() {
+                let _ = titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g));
+            }
+            return (Class::AgentApp, None);
         }
         return (Class::AgentApp, titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g)));
     }
@@ -1236,6 +1249,23 @@ mod tests {
     }
 
     #[test]
+    fn an_antigravity_window_respects_exclusions_when_the_title_cannot_resolve_the_folder() {
+        let (base, hidden, other) = siblings("antigravity-excluded");
+        let ex = excluding(&base, &[hidden.clone()]);
+        let app = Fake::new(&[(10, 1, "antigravity-app")]).cwd(10, &hidden);
+        for title in ["", "a long conversation about..."] {
+            let c = super::classify_with(&app, 10, "", title, &ex);
+            assert_eq!((c.class, c.project), (Class::Other, None));
+        }
+        let app = app.cwd(10, &other);
+        let c = super::classify_with(&app, 10, "", "chat - a - Antigravity", &ex);
+        assert_eq!((c.class, c.project), (Class::Other, None));
+        let c = super::classify_with(&app, 10, "", "", &ex);
+        assert_eq!((c.class, c.project), (Class::AgentApp, None));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn an_editor_window_takes_the_project_its_title_names() {
         let base = std::env::temp_dir().join(format!("kairos-classify-titled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1327,7 +1357,12 @@ mod tests {
             ("ai.opencode", "ai.opencode.desktop", Some(App::OpencodeDesktop)),
             ("opencode", "", Some(App::OpencodeDesktop)),
             ("t3code", "com.t3tools.t3code", None),
-            ("antigravity", "", None),
+            ("antigravity", "", Some(App::AntigravityApp)),
+            ("antigravity-app", "", Some(App::AntigravityApp)),
+            ("electron", "com.google.antigravity", Some(App::AntigravityApp)),
+            ("antigravity-ide", "", None),
+            ("antigravity-cli", "", None),
+            ("electron", "com.google.antigravity-ide", None),
         ];
         for (name, wclass, app) in cases {
             assert_eq!(agent_app(name, wclass), app, "{name} {wclass}");

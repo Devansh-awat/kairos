@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::t3code::{self, T3Code};
 use super::{uri_path, work, words, Found, Source, Tail};
-use crate::event::Kind;
+use crate::event::{App, Kind};
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
@@ -109,6 +109,38 @@ fn summary(root: &Path, id: &str) -> Option<Summary> {
     })
 }
 
+// The app shortens long titles to 25 characters. Only a complete title can identify the open project.
+pub fn desktop_folder(title: &str) -> Option<PathBuf> {
+    titled_folder(&dirs::home_dir()?.join(".gemini/antigravity"), title)
+}
+
+fn titled_folder(root: &Path, title: &str) -> Option<PathBuf> {
+    let body = title.strip_suffix(" - Antigravity")?;
+    let db = root.join("conversation_summaries.db");
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    c.busy_timeout(Duration::ZERO).ok()?;
+    // Either part may contain " - ". Don't choose between two possible splits or two folders.
+    let mut stmt = c.prepare(
+        "SELECT DISTINCT title, workspace_uris FROM conversation_summaries
+         WHERE title <> '' AND substr(?1, 1, length(title) + 3) = title || ' - ' LIMIT 2"
+    ).ok()?;
+    let mut rows = stmt.query([body]).ok()?;
+    let row = rows.next().ok()??;
+    let topic: String = row.get(0).ok()?;
+    let uris: String = row.get(1).ok()?;
+    if rows.next().ok()?.is_some() {
+        return None;
+    }
+    let uris: Vec<String> = serde_json::from_str(&uris).ok()?;
+    let [uri] = uris.as_slice() else { return None };
+    if !uri.starts_with("file:///") || uri.starts_with("file:////") {
+        return None;
+    }
+    let folder = uri_path(uri)?;
+    let name = body.strip_prefix(&topic)?.strip_prefix(" - ")?;
+    (folder.file_name()? == name).then_some(folder)
+}
+
 fn spawned(root: &Path, id: &str) -> bool {
     let name = format!("{id}.json");
     fs::read_dir(root.join("brain"))
@@ -124,13 +156,52 @@ fn workspace_from_cache(root: &Path, id: &str) -> Option<PathBuf> {
     map.iter().find(|(_, v)| v.as_str() == Some(id)).and_then(|(k, _)| uri_path(k))
 }
 
-fn history(root: &Path) -> Option<Vec<Value>> {
-    let mut f = fs::File::open(root.join("history.jsonl")).ok()?;
+fn last_lines(path: &Path) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(HISTORY_TAIL))).ok()?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+    f.take(HISTORY_TAIL).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+fn history(root: &Path) -> Option<Vec<Value>> {
+    Some(last_lines(&root.join("history.jsonl"))?.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+}
+
+fn desktop_log() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let dir = dirs::home_dir()?.join("Library/Logs/Antigravity");
+    #[cfg(not(target_os = "macos"))]
+    let dir = dirs::config_dir()?.join("Antigravity/logs");
+    Some(dir.join("language_server.log"))
+}
+
+// The IDE can share the app's transcript folder. The app's own log names the sending window
+// for each prompt, with a local clock and a conversation id. Neither the line nor the window id is saved.
+fn from_desktop(log: &Path, id: &str, ts: f64) -> bool {
+    let Some(lines) = last_lines(log) else { return false };
+    let Some(at) = chrono::DateTime::from_timestamp(ts as i64, 0) else { return false };
+    let stamp = |t: chrono::DateTime<chrono::Utc>| t.with_timezone(&chrono::Local).format("I%m%d %H:%M:%S").to_string();
+    let second = stamp(at);
+    let suffix = format!("\" for root_conversation_id=\"{id}\"");
+    lines.lines().rev().any(|line| {
+        let Some(line) = line.strip_suffix(&suffix) else { return false };
+        let line = line.strip_prefix("ERROR: logging before google.Init: ").unwrap_or(line);
+        let Some((prefix, window)) = line.split_once("] Recorded user message sender window \"") else { return false };
+        if !prefix.contains(" agentbrowser.go:") || window.is_empty() || window.contains('"') {
+            return false;
+        }
+        let Some((time, rest)) = prefix.split_once('.') else { return false };
+        let Some((micros, _)) = rest.split_once(' ') else { return false };
+        if micros.len() != 6 || !micros.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        // The transcript drops fractional seconds. Allow 100 ms for the two writes to straddle a second.
+        time == second
+            || (micros >= "900000" && at.checked_sub_signed(chrono::Duration::seconds(1)).is_some_and(|t| time == stamp(t)))
+            || (micros < "100000" && at.checked_add_signed(chrono::Duration::seconds(1)).is_some_and(|t| time == stamp(t)))
+    })
 }
 
 fn workspace_from_history(root: &Path, id: &str) -> Option<PathBuf> {
@@ -166,7 +237,7 @@ fn version(root: &Path) -> Option<String> {
     let mut logs = vec![root.join("cli.log")];
     match root.file_name()?.to_str()? {
         "antigravity-cli" => {}
-        "antigravity" => logs.extend(dirs::config_dir().map(|c| c.join("Antigravity/logs/language_server.log"))),
+        "antigravity" => logs.extend(desktop_log()),
         "antigravity-acp" => logs.extend(
             fs::read_dir(root.join("log"))
                 .into_iter()
@@ -454,7 +525,11 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
         if let Some(m) = selected_model(content) {
             c.model = Some(m);
         }
-        if c.sub || !typed(&c.root, ts) {
+        if c.sub {
+            return;
+        }
+        let desktop = t3.is_none() && c.root.ends_with("antigravity") && desktop_log().is_some_and(|p| from_desktop(&p, &c.id, ts));
+        if !desktop && !typed(&c.root, ts) {
             return;
         }
         let mut req = request(content);
@@ -488,14 +563,25 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
         out.push(Found {
             ts,
             cwd: c.cwd.clone(),
-            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, req), sent: None },
+            kind: Kind::Prompt {
+                words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root),
+                via: desktop.then_some(App::AntigravityApp), permissions: None, text_hash: prompt_hash(&c.id, req), sent: None,
+            },
         });
         return;
     }
     if source == "SYSTEM" && ty == "SYSTEM_MESSAGE" {
         let content = e.get("content").and_then(Value::as_str).unwrap_or("");
-        for sender in content.split("[Message] ").skip(1).filter_map(|m| m.split(" sender=").nth(1)?.split_whitespace().next()) {
-            c.waiting.remove(sender);
+        for message in content.split("[Message] ").skip(1) {
+            let Some(sender) = message.split_once(" sender=").and_then(|(_, rest)| rest.split_whitespace().next()) else { continue };
+            // A subagent that answered without send_message is reported by agy itself.
+            if sender == "system" {
+                if let Some((id, _)) = message.split_once(" content=Subagent ").and_then(|(_, s)| s.split_once(" has gone idle.")) {
+                    c.waiting.remove(id);
+                }
+            } else {
+                c.waiting.remove(sender);
+            }
             if !c.open && c.resumable {
                 c.woke = Some(ts);
             }
@@ -742,6 +828,63 @@ mod tests {
     fn write(p: &Path, text: &str) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn only_the_desktop_sender_for_this_prompt_names_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("language_server.log");
+        let at = chrono::Local::now();
+        let ts = at.timestamp() as f64;
+        let line = format!(
+            "{}.269468    1660 agentbrowser.go:817] Recorded user message sender window \"win\" for root_conversation_id=\"c1\"",
+            at.format("I%m%d %H:%M:%S")
+        );
+        assert!(!from_desktop(&log, "c1", ts));
+        write(&log, &format!("ERROR: logging before google.Init: {line}\r\n"));
+        assert!(from_desktop(&log, "c1", ts));
+        assert!(!from_desktop(&log, "c2", ts));
+        assert!(!from_desktop(&log, "c1", ts + 60.0));
+        write(&log, &line.replace("\"win\"", "\"\""));
+        assert!(!from_desktop(&log, "c1", ts));
+        write(&log, &line);
+        assert!(from_desktop(&log, "c1", ts));
+        assert!(!from_desktop(&log, "c1", ts - 1.0));
+        assert!(!from_desktop(&log, "c1", ts + 1.0));
+        write(&log, &line.replace(".269468", ".999980"));
+        assert!(from_desktop(&log, "c1", ts + 1.0));
+        assert!(!from_desktop(&log, "c1", ts + 2.0));
+        write(&log, &line.replace(".269468", ".000012"));
+        assert!(from_desktop(&log, "c1", ts - 1.0));
+        assert!(!from_desktop(&log, "c1", ts - 2.0));
+        write(&log, &line.replace(".269468", ".invalid"));
+        assert!(!from_desktop(&log, "c1", ts));
+    }
+
+    #[test]
+    fn the_app_window_needs_a_complete_title_and_one_matching_local_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries(title TEXT, workspace_uris TEXT);
+             INSERT INTO conversation_summaries VALUES
+             ('ok', '[\"file:///home/test/a%20b\"]'),
+             ('a', '[\"file:///home/test/b%20-%20c\"]'),
+             ('two', '[\"file:///home/test/project\",\"file:///home/test/other\"]'),
+             ('remote', '[\"file://host/share/project\"]'),
+             ('win', '[\"file:///C%3A/src/project\"]');"
+        ).unwrap();
+        let folder = |title| titled_folder(dir.path(), title);
+        assert_eq!(folder("ok - a b - Antigravity"), Some(PathBuf::from("/home/test/a b")));
+        assert_eq!(folder("a - b - c - Antigravity"), Some(PathBuf::from("/home/test/b - c")));
+        db.execute("INSERT INTO conversation_summaries VALUES ('a - b', '[\"file:///other/c\"]')", []).unwrap();
+        assert_eq!(folder("a - b - c - Antigravity"), None);
+        assert_eq!(folder("win - project - Antigravity"), Some(PathBuf::from("C:/src/project")));
+        for title in ["Antigravity", "ok - my project - Antig...", "ok - other - Antigravity", "two - project - Antigravity", "remote - project - Antigravity"] {
+            assert_eq!(folder(title), None, "{title}");
+        }
+        db.execute("INSERT INTO conversation_summaries VALUES ('ok', '[\"file:///other/a%20b\"]')", []).unwrap();
+        assert_eq!(folder("ok - a b - Antigravity"), None);
     }
 
     #[test]
@@ -1099,6 +1242,10 @@ mod tests {
         let ends = |lines: &[&str]| -> Vec<f64> { run(lines).iter().filter(|f| f.kind.name() == "reply_done").map(|f| f.ts).collect() };
         let done = ts(&serde_json::from_str(DONE).unwrap()).unwrap();
         assert_eq!(ends(&[USER, &planner(2, &invoke.to_string()), &created, waits, other, message, DONE]), [done]);
+        let idle = message.replace("sender=sub-1", "sender=system").replace("content=Added it.", "content=Subagent sub-1 has gone idle. This was the subagent's most recent response: Added it.");
+        assert_eq!(ends(&[USER, &created, waits, &idle, DONE]), [done]);
+        assert!(ends(&[USER, &created, waits, &idle.replace("sub-1", "sub-2"), DONE]).is_empty());
+        assert!(ends(&[USER, &created, waits, &idle.replace("sender=system", "sender=other"), DONE]).is_empty());
         let waited = ts(&serde_json::from_str(waits).unwrap()).unwrap();
         assert_eq!(ends(&[USER, &planner(2, &invoke.to_string()), waits]), [waited], "a subagent that never started holds nothing up");
     }

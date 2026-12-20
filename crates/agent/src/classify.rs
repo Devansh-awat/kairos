@@ -251,7 +251,7 @@ pub fn runs_children(name: &str, wclass: &str) -> bool {
         || lower.starts_with("jetbrains-")
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Tree {
     ppid: HashMap<u32, u32>,
     children: HashMap<u32, Vec<u32>>,
@@ -317,6 +317,14 @@ pub trait Procs {
     /// The terminal device the process runs on, where the system can tell.
     #[cfg(unix)]
     fn tty(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+    /// The link of a session `kairos ssh` or `kairos mosh` started, from the process's environment (see `remote`).
+    fn link(&self, _pid: u32) -> Option<String> {
+        None
+    }
+    /// What the remote session `link` shows, asking its machine.
+    fn remote(&self, _link: &str) -> Option<crate::remote::Shown> {
         None
     }
 }
@@ -584,6 +592,14 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
         return (Class::AgentTerminal, project);
     }
+    // ssh or mosh-client from `kairos ssh`/`kairos mosh` shows another machine's session: classed by what it runs there,
+    // and Other while the machine doesn't answer, never by the local folder ssh was started in.
+    if let Some(link) = desc.iter().find_map(|&(c, _)| p.link(c)) {
+        return match p.remote(&link) {
+            Some(shown) => classify_terminal(&shown, crate::remote::ROOT, false, "", g),
+            None => (Class::Other, None),
+        };
+    }
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
         return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.project(&c)));
@@ -610,6 +626,12 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         Some(proj) => (Class::Testing, Some(proj)),
         None => (Class::Other, None),
     }
+}
+
+#[cfg(test)]
+pub fn classify_terminal_for_test<P: Procs>(p: &P, pid: u32) -> (Class, Option<Project>) {
+    let ex = Exclusions::default();
+    classify_terminal(p, pid, false, "", &Guard { ex: &ex, hit: Cell::new(false), tested: Cell::new(None) })
 }
 
 #[derive(Debug, Clone, PartialEq)]

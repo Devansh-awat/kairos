@@ -88,6 +88,14 @@ impl Procs for ProcFs {
         fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
+    fn link(&self, pid: u32) -> Option<String> {
+        crate::remote::link_in_env(fs::read(format!("/proc/{pid}/environ")).ok()?.split(|&c| c == 0))
+    }
+
+    fn remote(&self, link: &str) -> Option<crate::remote::Shown> {
+        crate::remote::shown(link)
+    }
+
     fn cmdline(&self, pid: u32) -> Vec<String> {
         fs::read(format!("/proc/{pid}/cmdline"))
             .map(|b| {

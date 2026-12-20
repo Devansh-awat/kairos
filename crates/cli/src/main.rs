@@ -20,7 +20,7 @@ use kairos_core::{analyze, find_session_files, parse_file, Options, Report};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 
-const USAGE: &str = "usage: kairos analyze [--days N] [--json] [--think-secs S] [DIR...]\n       kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos labels [N]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos start\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print";
+const USAGE: &str = "usage: kairos analyze [--days N] [--json] [--think-secs S] [DIR...]\n       kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos labels [N]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos start\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print\n       kairos ssh|mosh [ARGS...]";
 
 struct Args {
     opts: Options,
@@ -117,6 +117,23 @@ fn run() -> Result<ExitCode> {
         Some("hooks") if raw.get(1).map(String::as_str) == Some("print") => {
             hook::print_snippet();
             return Ok(ExitCode::SUCCESS);
+        }
+        // A session on a machine in remotes.json, named by a link both machines can see (kairos_core::remote).
+        #[cfg(unix)]
+        Some(cmd @ ("ssh" | "mosh")) => {
+            use kairos_core::remote::{new_link, LINK};
+            use std::os::unix::process::CommandExt;
+            let link = new_link();
+            let mut c = std::process::Command::new(cmd);
+            c.env(LINK, &link);
+            if cmd == "ssh" {
+                // The machine's sshd needs `AcceptEnv KAIROS_LINK`.
+                c.args(["-o", &format!("SendEnv={LINK}")]);
+            } else {
+                c.arg(format!("--server=env {LINK}={link} mosh-server"));
+            }
+            let err = c.args(&raw[1..]).exec();
+            bail!("couldn't start {cmd}: {err}");
         }
         Some("report") => {
             report::report(&raw[1..])?;

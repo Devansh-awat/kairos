@@ -62,6 +62,17 @@ Kairos is built by privacy nerds, so we care a lot about keeping your stuff on y
 - `kairos pause [30m|1h|2h|tomorrow]` / `kairos resume` pauses and resumes tracking anytime.
 - `kairos uninstall` removes Kairos (and only the plugins it installed) while keeping your local data.
 
+## Working on another machine over ssh or mosh
+
+Agents running on a server you reach from a terminal on this computer count too. This computer still decides when you're working (the window in front, your keyboard and mouse); it asks the server which programs the session runs, and reads the agents' logs through the server's home folder mounted here.
+
+1. Mount the server's home folder, for example with `rclone nfsmount :sftp:/home/ada ~/mnt/box --sftp-ssh "ssh box" --daemon`, or with sshfs.
+2. List the server in `remotes.json` in Kairos's data folder: `[{"name": "box", "ssh": "box", "home": "/home/ada", "mount": "/Users/ada/mnt/box"}]`, then restart kairosd (`kairos start`).
+3. Start sessions with `kairos ssh box` or `kairos mosh box` (`alias ssh='kairos ssh'` works). For ssh, add `AcceptEnv KAIROS_LINK` to the server's sshd config.
+4. If Kairos also runs on the server, stop it there, or the same turns are counted from both devices.
+
+Nothing new leaves your computer: what the server reports is only used to class the window, like the processes kairosd looks at here.
+
 ## Self-hosting
 
 Copy `deploy/.env.example` to `deploy/.env`, fill it in, and run `deploy/deploy.sh`. It builds the server and starts it with Postgres via Docker Compose. Sign-in uses Hack Club Auth.

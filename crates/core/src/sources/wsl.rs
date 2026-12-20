@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::{Found, Health, Source};
 use crate::event::Kind;
+use crate::remote::Remote;
 
 /// `\\wsl$` and not `\\wsl.localhost`: a path under it only works while the distro runs, the other can start the distro.
 pub fn distro_root(distro: &str) -> PathBuf {
@@ -29,11 +30,12 @@ pub fn windows_path(root: &Path, linux: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::iter::once(root.trim_end_matches('\\')).chain(parts).collect::<Vec<_>>().join(r"\")))
 }
 
-/// A reader of one home inside one distro. Its findings carry Windows paths, so they file under the same projects as
-/// the agent's own work on Windows would.
+/// A reader of one home inside one distro, or of a machine's home mounted here (see `remote`). Its findings carry paths
+/// here, so they file under the same projects as the agent's own work here would.
 pub struct Wsl {
     name: &'static str,
     root: PathBuf,
+    remote: Option<Remote>,
     inner: Box<dyn Source>,
 }
 
@@ -41,11 +43,21 @@ impl Wsl {
     /// `home` is the Linux home the reader's folders are in, for the name its progress is saved under.
     pub fn new(distro: &str, home: &str, inner: Box<dyn Source>) -> Wsl {
         let name: &'static str = Box::leak(format!("{}@wsl:{distro}:{home}", inner.name()).into_boxed_str());
-        Wsl { name, root: distro_root(distro), inner }
+        Wsl { name, root: distro_root(distro), remote: None, inner }
+    }
+
+    /// `alive` is a folder that is there only while the home is mounted: an empty mount point would look like every log
+    /// deleted, and a log seen again later would be read again from its start.
+    pub fn remote(r: &Remote, alive: PathBuf, inner: Box<dyn Source>) -> Wsl {
+        let name: &'static str = Box::leak(format!("{}@ssh:{}", inner.name(), r.name).into_boxed_str());
+        Wsl { name, root: alive, remote: Some(r.clone()), inner }
     }
 
     fn map(&self, mut f: Found) -> Found {
-        let linux = |p: &str| p.starts_with('/').then(|| windows_path(&self.root, p)).flatten();
+        let linux = |p: &str| match &self.remote {
+            Some(r) => r.local(p),
+            None => p.starts_with('/').then(|| windows_path(&self.root, p)).flatten(),
+        };
         if let Some(cwd) = f.cwd.as_ref().and_then(|c| c.to_str()).and_then(linux) {
             f.cwd = Some(cwd);
         }
@@ -263,6 +275,30 @@ mod tests {
         assert_eq!(got[0].cwd, Some(win("/home/ada/app")));
         assert_eq!(got[0].kind, edit(&win("/home/ada/app/src/a.rs").to_string_lossy()));
         assert_eq!(got[1].kind, edit("src/b.rs"), "a path from the session's folder is joined to its Windows path later");
+    }
+
+    #[test]
+    fn a_mounted_machines_findings_carry_paths_in_the_mount_and_wait_for_it() {
+        let edit = |path: &str| Kind::AgentEdit { session: "s".into(), path: path.into(), added: 1, removed: 0 };
+        let found = || {
+            vec![
+                Found { ts: 1.0, cwd: Some(PathBuf::from("/home/ada/app")), kind: edit("/home/ada/app/src/a.rs") },
+                Found { ts: 2.0, cwd: Some(PathBuf::from("/srv/x")), kind: edit("src/b.rs") },
+            ]
+        };
+        let mount = std::env::temp_dir().join(format!("kairos-remote-mount-{}", std::process::id()));
+        let r = Remote { name: "box".into(), ssh: "box".into(), home: "/home/ada".into(), mount: mount.clone() };
+        let alive = mount.join(".claude");
+        let mut w = Wsl::remote(&r, alive.clone(), Box::new(One(found())));
+        assert_eq!(w.name(), "claude_code@ssh:box");
+        assert!(w.poll().is_empty(), "nothing is read while the home isn't mounted");
+        fs::create_dir_all(&alive).unwrap();
+        let mut w = Wsl::remote(&r, alive, Box::new(One(found())));
+        let got = w.poll();
+        assert_eq!(got[0].cwd, Some(mount.join("app")));
+        assert_eq!(got[0].kind, edit(&mount.join("app/src/a.rs").to_string_lossy()));
+        assert_eq!(got[1].cwd, Some(PathBuf::from("/srv/x")), "outside the home stays as it is, so it finds no project");
+        let _ = fs::remove_dir_all(&mount);
     }
 
     struct Rows(PathBuf);

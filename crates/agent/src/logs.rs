@@ -210,6 +210,12 @@ pub fn spawn(
             }
         }
         let mut wsl = crate::wsl::Readers::new(state_path.with_file_name("wsl"));
+        let mut remotes = crate::remote::readers();
+        for s in &mut remotes {
+            if let Some(v) = saved.get(s.name()) {
+                s.restore(v);
+            }
+        }
         let mut projects = Lookups::new();
         let mut saved_text = String::new();
         let mut saved_at = Instant::now() - SAVE_EVERY;
@@ -220,7 +226,7 @@ pub fn spawn(
             let mut reported = false;
             let pass = Instant::now();
             let mut pass_found = 0;
-            for s in srcs.iter_mut().chain(wsl.running()) {
+            for s in srcs.iter_mut().chain(wsl.running()).chain(remotes.iter_mut()) {
                 let polled = Instant::now();
                 let found = s.poll();
                 slow::note_n("source_poll", s.name(), polled, found.len());
@@ -267,7 +273,7 @@ pub fn spawn(
                 // A reader for a distro that hasn't run since kairosd started keeps where it was.
                 let mut state: Map<String, Value> =
                     saved.as_object().into_iter().flatten().filter(|(k, _)| k.contains("@wsl:")).map(|(k, v)| (k.clone(), v.clone())).collect();
-                state.extend(srcs.iter().chain(wsl.all()).map(|s| (s.name().to_string(), s.state())));
+                state.extend(srcs.iter().chain(wsl.all()).chain(remotes.iter()).map(|s| (s.name().to_string(), s.state())));
                 let saving = Instant::now();
                 let text = Value::Object(state).to_string();
                 if text != saved_text {

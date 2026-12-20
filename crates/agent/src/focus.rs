@@ -48,7 +48,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 let mut c = platform::classify(fg, &ex);
                 // While frames are on, a making app is a window of its own class, in the project of the file its title
                 // names. A file in an excluded folder leaves it Other, so no frames are taken of it.
-                if c.class == Class::Other && frames::making_app(&c.app, &fg.wclass).is_some() {
+                if c.class == Class::Other && !c.terminal && frames::making_app(&c.app, &fg.wclass).is_some() {
                     match frames::of_title(&fg.title, &ex) {
                         Place::Excluded => {}
                         Place::Project(p) => (c.class, c.project) = (Class::Making, Some(p)),
@@ -66,9 +66,10 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     class: c.class,
                     project: c.project.as_ref().map(|p| p.id.clone()),
                     testing: c.testing,
+                    terminal: c.terminal,
                     since: now(),
                 }));
-                if runs_children(&c.app, &fg.wclass) || is_opencode_desktop(&c.app, &fg.wclass) {
+                if c.terminal || runs_children(&c.app, &fg.wclass) || is_opencode_desktop(&c.app, &fg.wclass) {
                     recheck = RECHECK_HOST;
                 }
                 if let Some(p) = &c.project {

@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::classify::{is_one_of, is_terminal, Procs};
+use crate::classify::{is_one_of, is_terminal_window, Procs};
 use crate::now;
 use crate::platform::Foreground;
 
@@ -182,7 +182,7 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
             if seen.is_none() || polls % RESCAN == 0 {
                 let scanning = std::time::Instant::now();
                 let p = (hooks.scan)();
-                let terminal = is_terminal(&p.name(fg.pid), &fg.wclass);
+                let terminal = is_terminal_window(&p, fg.pid, &p.name(fg.pid), &fg.wclass);
                 seen = Some(if terminal {
                     let (sessions, away) = sessions(&p, fg.pid);
                     (true, sessions, away)

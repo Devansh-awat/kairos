@@ -832,7 +832,10 @@ mod tests {
         tree: Tree,
         procs: HashMap<u32, (&'static str, Option<PathBuf>, Vec<String>)>,
         exes: HashMap<u32, PathBuf>,
+        // Terminal devices are unix-only.
+        #[cfg_attr(windows, allow(dead_code))]
         ttys: HashMap<u32, u64>,
+        #[cfg_attr(windows, allow(dead_code))]
         untyped: Vec<u64>,
     }
 
@@ -856,6 +859,7 @@ mod tests {
             self
         }
 
+        #[cfg_attr(windows, allow(dead_code))]
         fn tty(mut self, pid: u32, dev: u64) -> Fake {
             self.ttys.insert(pid, dev);
             self

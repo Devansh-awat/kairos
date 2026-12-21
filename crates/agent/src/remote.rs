@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kairos_core::remote::{self, Remote};
 use kairos_core::sources::wsl::Wsl;
-use kairos_core::sources::{claude, codex, Source};
+use kairos_core::sources::{antigravity, claude, codex, Source};
 
 use crate::classify::{normalize, Procs, Tree};
 
@@ -331,6 +331,7 @@ fn run(r: &Remote, script: &[u8], args: &[&str], timeout: Duration) -> Option<Ve
 const SYNC: &str = r#"
 cd || exit 1
 { find .claude/projects .codex/sessions -type f -name '*.jsonl' -mtime -2 -printf '%s\t%T@\t%p\n' 2>/dev/null
+  find .gemini/antigravity .gemini/antigravity-cli .gemini/antigravity-ide -type f -path '*/brain/*/.system_generated/logs/transcript.jsonl' -mtime -2 -printf '%s\t%T@\t%p\n' 2>/dev/null
   find . -maxdepth 4 \( -name node_modules -o \( -name '.?*' ! -name .git \) \) -prune -o -path '*/.git/*' ! -name config -prune -o -path '*/.git/config' -type f -printf '%s\t%T@\t%P\n' 2>/dev/null
 } | awk -F'\t' -v C="$1" -v K="$K" '
 BEGIN { n = split(K, L, "\n"); for (i = 1; i <= n; i++) { t = index(L[i], "\t"); if (t) h[substr(L[i], t + 1)] = substr(L[i], 1, t - 1) + 0 } }
@@ -483,7 +484,7 @@ fn apply(root: &std::path::Path, mut out: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Claude Code and Codex as they keep their logs on each machine, read from the copy kept here (see `sync`).
+/// Claude Code, Codex and Antigravity as they keep their logs on each machine, read from the copy kept here (see `sync`).
 pub fn readers() -> Vec<Box<dyn Source>> {
     let mut out: Vec<Box<dyn Source>> = Vec::new();
     for r in remote::load() {
@@ -497,6 +498,9 @@ pub fn readers() -> Vec<Box<dyn Source>> {
         let projects = claude.join("projects");
         out.push(Box::new(Wsl::remote(&r, claude.clone(), Box::new(claude::Claude::without_t3(vec![projects])))));
         out.push(Box::new(Wsl::remote(&r, codex.clone(), Box::new(codex::Codex::new(vec![codex.join("sessions")])))));
+        let gemini = at(&[".gemini"]);
+        let agy = ["antigravity", "antigravity-cli", "antigravity-ide"].iter().map(|d| gemini.join(d)).collect();
+        out.push(Box::new(Wsl::remote(&r, gemini, Box::new(antigravity::Antigravity::new(agy)))));
     }
     out
 }
@@ -548,6 +552,8 @@ mod tests {
         std::fs::write(home.join("app/.git/config"), config).unwrap();
         std::fs::create_dir_all(home.join(".claude/projects/p")).unwrap();
         std::fs::write(home.join(".claude/projects/p/s.jsonl"), "old\n").unwrap();
+        let agy = ".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl";
+        std::fs::create_dir_all(home.join(agy).parent().unwrap()).unwrap();
         let sync = |since: u64| {
             let mut have = Vec::new();
             list(&copy, &copy, &mut have);
@@ -568,6 +574,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copy.join("app/.git/config")).unwrap(), config, "a project name on the first copy");
         assert_eq!(std::fs::read(copy.join(".claude/projects/p/s.jsonl")).unwrap(), b"\0\0\0\0", "an old log is only its size");
         assert!(sync(later).is_empty(), "nothing new, nothing sent");
+        std::fs::write(home.join(agy), "{}\n").unwrap();
+        sync(0);
+        assert_eq!(std::fs::read(copy.join(agy)).unwrap(), b"{}\n", "Antigravity's transcripts come too");
         let renamed = config.replace("o/app", "o/new");
         std::fs::write(home.join("app/.git/config"), &renamed).unwrap();
         sync(0);

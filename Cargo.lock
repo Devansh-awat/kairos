@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-agent"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-cli"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-core"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1383,12 +1383,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "walkdir",
 ]
 
 [[package]]
 name = "kairos-release"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1397,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-server"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "askama",
@@ -1425,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "kairos-sim"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "chrono",

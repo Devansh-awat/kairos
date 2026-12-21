@@ -189,9 +189,10 @@ fn run(r: &Remote, script: &[u8], args: &[&str], timeout: Duration) -> Option<Ve
 
 // Runs on the machine with $1, the time of the last copy, after "K=" and the size and path of each file the copy here has,
 // one a line. Prints, for each agent log written in the last two days and each repo's .git/config near the home, what the
-// copy is missing: "D<tab>from<tab>count<tab>path" and that many bytes from that offset, or, for a file the copy hasn't
+// copy is missing: "D<tab>from<tab>count<tab>path" and that many bytes from that offset, or, for a log the copy hasn't
 // seen that last changed before $1, "P<tab>size<tab>0<tab>path" and no bytes: what it had then was already counted (by
-// this computer, or by Kairos on the machine).
+// this computer, or by Kairos on the machine). A .git/config is small and written over, not added to: it comes whole
+// whenever the copy lacks it or it changed.
 const SYNC: &str = r#"
 cd || exit 1
 { find .claude/projects .codex/sessions -type f -name '*.jsonl' -mtime -2 -printf '%s\t%T@\t%p\n' 2>/dev/null
@@ -199,6 +200,7 @@ cd || exit 1
 } | awk -F'\t' -v C="$1" -v K="$K" '
 BEGIN { n = split(K, L, "\n"); for (i = 1; i <= n; i++) { t = index(L[i], "\t"); if (t) h[substr(L[i], t + 1)] = substr(L[i], 1, t - 1) + 0 } }
 { f = $3; s = $1 + 0
+  if (f ~ /(^|\/)\.git\/config$/) { if (!(f in h) || h[f] != s || $2 + 0 >= C) print "D\t0\t" s "\t" f; next }
   if (!(f in h)) { if ($2 + 0 < C) { print "P\t" s "\t0\t" f; next }; o = 0 } else o = h[f]
   if (o > s) o = 0
   if (o == s) next
@@ -345,6 +347,45 @@ mod tests {
         assert!(apply(&root, b"D\t0\t9\ta\nshort").is_err(), "a cut-off answer isn't taken");
         let _ = std::fs::remove_dir_all(&root);
     }
+    // The script needs GNU find, as on the Linux machines it runs on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_copy_skips_old_logs_but_brings_repo_configs_whole() {
+        let base = std::env::temp_dir().join(format!("kairos-remote-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (home, copy) = (base.join("home"), base.join("copy"));
+        let config = "[remote \"origin\"]\n\turl = https://github.com/o/app\n";
+        std::fs::create_dir_all(home.join("app/.git")).unwrap();
+        std::fs::write(home.join("app/.git/config"), config).unwrap();
+        std::fs::create_dir_all(home.join(".claude/projects/p")).unwrap();
+        std::fs::write(home.join(".claude/projects/p/s.jsonl"), "old\n").unwrap();
+        let sync = |since: u64| {
+            let mut have = Vec::new();
+            list(&copy, &copy, &mut have);
+            let mut script = b"K=$(cat <<'KAIROS_LIST'\n".to_vec();
+            have.iter().for_each(|(rel, size)| script.extend_from_slice(format!("{size}\t{rel}\n").as_bytes()));
+            script.extend_from_slice(b"KAIROS_LIST\n)\n");
+            script.extend_from_slice(SYNC.as_bytes());
+            let mut sh = Command::new("sh");
+            sh.args(["-s", "--", &since.to_string()]).env("HOME", &home);
+            let mut child = sh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(&script).unwrap();
+            let out = child.wait_with_output().unwrap().stdout;
+            apply(&copy, &out).unwrap();
+            out
+        };
+        let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 60;
+        sync(later);
+        assert_eq!(std::fs::read_to_string(copy.join("app/.git/config")).unwrap(), config, "a project name on the first copy");
+        assert_eq!(std::fs::read(copy.join(".claude/projects/p/s.jsonl")).unwrap(), b"\0\0\0\0", "an old log is only its size");
+        assert!(sync(later).is_empty(), "nothing new, nothing sent");
+        let renamed = config.replace("o/app", "o/new");
+        std::fs::write(home.join("app/.git/config"), &renamed).unwrap();
+        sync(0);
+        assert_eq!(std::fs::read_to_string(copy.join("app/.git/config")).unwrap(), renamed, "written over, sent whole");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use crate::classify::classify_terminal_for_test;
     use kairos_core::event::Class;
 

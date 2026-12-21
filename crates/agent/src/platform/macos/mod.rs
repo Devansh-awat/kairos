@@ -52,7 +52,9 @@ fn focus(out: Sender<Option<Foreground>>) {
             use crate::classify::Procs;
             let snap = procs::LibProc::scan();
             let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
+            // Only while it takes the keys: a panel left open isn't what's being used once typing goes elsewhere.
             crate::classify::is_terminal_window(&snap, pid, &snap.name(pid), &wclass)
+                && snap.tree().descendants(pid).into_iter().any(|(c, _)| snap.tty(c).is_some_and(|t| snap.typed_into(t)))
         });
         if front != seen {
             seen = front;
@@ -66,6 +68,10 @@ fn focus(out: Sender<Option<Foreground>>) {
 
 fn typed_within(secs: f64) -> bool {
     since(CGEventType::KeyDown).is_some_and(|key| key <= secs + 0.2)
+}
+
+fn since_key() -> Option<f64> {
+    since(CGEventType::KeyDown)
 }
 
 fn idle_secs() -> Option<f64> {

@@ -5,18 +5,19 @@ mod procs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kairos_core::exclude::Exclusions;
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 
-use crate::classify::{classify_with, Classified};
+use crate::classify::{classify_with, terminal_window, Classified, PanelFocus, Procs, Terminal};
 use crate::diag::diag;
 use crate::platform::{ttys, Backends, Foreground, InputWatch, Sinks};
 use crate::{now, Msg};
 
 const POLL: Duration = Duration::from_secs(1);
 const IDLE_SECS: f64 = 60.0;
+const PANEL_RESCAN: Duration = Duration::from_secs(5);
 // kCGAnyInputEventType is the C macro `(CGEventType)(~0)`, which the bindings don't carry.
 const ANY_INPUT: CGEventType = CGEventType(u32::MAX);
 
@@ -26,10 +27,11 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 
 pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
     let mut snap = procs::LibProc::scan();
+    let terminal = terminal_window(&snap, fg.pid, &fg.wclass);
     if !fg.sessions.is_empty() {
         snap.show(fg.pid, &fg.sessions);
     }
-    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, terminal, ex)
 }
 
 pub fn godot_holds(dir: &Path) -> bool {
@@ -44,18 +46,44 @@ pub fn spawn(sinks: Sinks) -> Backends {
     Backends { focus: "cgwindowlist", idle, ..Backends::NONE }
 }
 
-fn foreground((pid, window): (u32, u64)) -> Foreground {
+fn foreground((pid, window): (u32, u64), sessions: Vec<u32>) -> Foreground {
     let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
-    Foreground { pid, wclass, title: String::new(), sessions: Vec::new(), window }
+    Foreground { pid, wclass, title: String::new(), sessions, window }
 }
 
 fn focus(out: Sender<Option<Foreground>>) {
-    let mut seen = None;
+    let mut seen = (None, Vec::new());
+    let mut panel_procs: Option<(Vec<u32>, Instant, procs::LibProc)> = None;
+    let mut keyboard = PanelFocus::default();
     loop {
-        let front = front::front_window();
-        if front != seen {
-            seen = front;
-            if out.send(front.map(foreground)).is_err() {
+        let (normal, panels) = front::front_windows();
+        let at = now();
+        let key_at = since_key().map(|s| at - s);
+        let now_seen = if panels.is_empty() {
+            panel_procs = None;
+            (keyboard.front(normal, &[], at, key_at, |_| false), Vec::new())
+        } else {
+            // One scan for the panels on screen, taken again when they change or it's old enough to miss a new shell.
+            let pids: Vec<u32> = panels.iter().map(|&(pid, _)| pid).collect();
+            if panel_procs.as_ref().is_some_and(|(p, at, _)| *p != pids || at.elapsed() >= PANEL_RESCAN) {
+                panel_procs = None;
+            }
+            let (_, _, snap) = panel_procs.get_or_insert_with(|| (pids, Instant::now(), procs::LibProc::scan()));
+            let front = keyboard.front(normal, &panels, at, key_at, |pid| {
+                let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
+                // Only while it takes the keys: a panel left open isn't what's being used once typing goes elsewhere.
+                terminal_window(snap, pid, &wclass) == Terminal::Yes
+                    && snap.tree().descendants(pid).into_iter().any(|(c, _)| snap.tty(c).is_some_and(|t| snap.typed_into(t)))
+            });
+            let sessions = match front.filter(|_| front != normal) {
+                Some((pid, _)) => ttys::typed_session(snap, pid).unwrap_or_else(|| if front == seen.0 { seen.1.clone() } else { vec![pid] }),
+                None => Vec::new(),
+            };
+            (front, sessions)
+        };
+        if now_seen != seen {
+            seen = now_seen;
+            if out.send(seen.0.map(|front| foreground(front, seen.1.clone()))).is_err() {
                 return;
             }
         }
@@ -65,6 +93,10 @@ fn focus(out: Sender<Option<Foreground>>) {
 
 fn typed_within(secs: f64) -> bool {
     since(CGEventType::KeyDown).is_some_and(|key| key <= secs + 0.2)
+}
+
+fn since_key() -> Option<f64> {
+    since(CGEventType::KeyDown)
 }
 
 fn idle_secs() -> Option<f64> {
@@ -176,8 +208,6 @@ mod tests {
 
     #[test]
     fn reads_own_process() {
-        use crate::classify::Procs;
-
         let pid = std::process::id();
         let snap = procs::LibProc::scan();
         assert_eq!(snap.tree().parent(pid), Some(std::os::unix::process::parent_id()));

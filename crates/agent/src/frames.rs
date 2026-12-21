@@ -181,6 +181,8 @@ pub struct Target {
     pub class: Class,
     pub project: Option<String>,
     pub testing: Option<Testing>,
+    /// A terminal's window, or one of an app that runs a shell and may show it.
+    pub terminal: bool,
     /// When the window came to front.
     pub since: f64,
 }
@@ -239,7 +241,7 @@ pub fn pick(t: &Target, extra: &[String]) -> Option<String> {
         Class::Making => listed(&t.name, &t.wclass, extra),
         Class::Testing if t.project.is_some() => {
             let wclass = t.wclass.to_lowercase();
-            if t.name.is_empty() || is_browser(&t.name, &wclass) || is_terminal(&t.name, &wclass) || titles_matter(&t.name, &wclass) {
+            if t.terminal || t.name.is_empty() || is_browser(&t.name, &wclass) || is_terminal(&t.name, &wclass) || titles_matter(&t.name, &wclass) {
                 return None;
             }
             listed(&t.name, &t.wclass, extra).or_else(|| matches!(t.testing, Some(Testing::Program | Testing::Runtime)).then(|| t.name.clone()))
@@ -574,7 +576,7 @@ mod tests {
 
     fn t(name: &str, wclass: &str, class: Class, project: Option<&str>) -> Target {
         let testing = (class == Class::Testing).then_some(Testing::Program);
-        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into), testing, since: 0.0 }
+        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into), testing, terminal: false, since: 0.0 }
     }
 
     #[test]
@@ -596,6 +598,8 @@ mod tests {
         assert_eq!(pick(&started("notepad", Testing::Folder), &[]), None);
         assert_eq!(pick(&started("game", Testing::Program), &[]), Some("game".into()));
         assert_eq!(pick(&started("python3", Testing::Runtime), &[]), Some("python3".into()));
+        let unlisted = Target { terminal: true, ..started("vorssaintdeveloper", Testing::Program) };
+        assert_eq!(pick(&unlisted, &["vorssaintdeveloper".into()]), None, "a terminal nobody listed, running the project's program");
         assert_eq!(pick(&started("krita", Testing::Folder), &[]), Some("krita".into()), "a making app still is");
         assert_eq!(pick(&started("mpv", Testing::Folder), &["mpv".into()]), Some("mpv".into()), "added by the person");
     }

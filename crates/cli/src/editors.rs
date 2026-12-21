@@ -46,19 +46,37 @@ struct JetBrains {
     /// The start of the IDE's config folder names, `IntelliJIdea2025.1` and the like.
     codes: &'static [&'static str],
     cli: &'static str,
+    /// The folder its config folders are in (`%APPDATA%\JetBrains`), and the one in Program Files its installer uses.
+    vendor: &'static str,
+    program_files: &'static str,
+    /// The folder its Linux download unpacks to, which people put in home or /usr/local, also the name of its snap.
+    unpacks_to: Option<&'static str>,
 }
 
-const JETBRAINS: [JetBrains; 10] = [
-    JetBrains { name: "IntelliJ IDEA", codes: &["IntelliJIdea", "IdeaIC"], cli: "idea" },
-    JetBrains { name: "PyCharm", codes: &["PyCharm", "PyCharmCE"], cli: "pycharm" },
-    JetBrains { name: "WebStorm", codes: &["WebStorm"], cli: "webstorm" },
-    JetBrains { name: "GoLand", codes: &["GoLand"], cli: "goland" },
-    JetBrains { name: "RustRover", codes: &["RustRover"], cli: "rustrover" },
-    JetBrains { name: "RubyMine", codes: &["RubyMine"], cli: "rubymine" },
-    JetBrains { name: "PhpStorm", codes: &["PhpStorm"], cli: "phpstorm" },
-    JetBrains { name: "CLion", codes: &["CLion"], cli: "clion" },
-    JetBrains { name: "DataGrip", codes: &["DataGrip"], cli: "datagrip" },
-    JetBrains { name: "Rider", codes: &["Rider"], cli: "rider" },
+const fn jb(name: &'static str, codes: &'static [&'static str], cli: &'static str) -> JetBrains {
+    JetBrains { name, codes, cli, vendor: "JetBrains", program_files: "JetBrains", unpacks_to: None }
+}
+
+const JETBRAINS: [JetBrains; 11] = [
+    jb("IntelliJ IDEA", &["IntelliJIdea", "IdeaIC"], "idea"),
+    jb("PyCharm", &["PyCharm", "PyCharmCE"], "pycharm"),
+    jb("WebStorm", &["WebStorm"], "webstorm"),
+    jb("GoLand", &["GoLand"], "goland"),
+    jb("RustRover", &["RustRover"], "rustrover"),
+    jb("RubyMine", &["RubyMine"], "rubymine"),
+    jb("PhpStorm", &["PhpStorm"], "phpstorm"),
+    jb("CLion", &["CLion"], "clion"),
+    jb("DataGrip", &["DataGrip"], "datagrip"),
+    jb("Rider", &["Rider"], "rider"),
+    // Google's build of IntelliJ, laid out like JetBrains' own (developer.android.com/studio/troubleshoot).
+    JetBrains {
+        name: "Android Studio",
+        codes: &["AndroidStudio", "AndroidStudioPreview"],
+        cli: "studio",
+        vendor: "Google",
+        program_files: "Android",
+        unpacks_to: Some("android-studio"),
+    },
 ];
 
 /// A plugin Kairos added, so uninstall can take out exactly that.
@@ -285,14 +303,14 @@ fn code_has_heartbeats(cli: &Path) -> Option<bool> {
 }
 
 /// Where JetBrains IDEs keep each version's settings, and the plugins folder for a version's folder name.
-fn jetbrains_layout(home: &Path) -> (PathBuf, impl Fn(&str) -> PathBuf) {
+fn jetbrains_layout(ide: &JetBrains, home: &Path) -> (PathBuf, impl Fn(&str) -> PathBuf) {
     let (config, plugins) = if cfg!(windows) {
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"));
-        (appdata.join("JetBrains"), None)
+        (appdata.join(ide.vendor), None)
     } else if cfg!(target_os = "macos") {
-        (home.join("Library/Application Support/JetBrains"), None)
+        (home.join("Library/Application Support").join(ide.vendor), None)
     } else {
-        (home.join(".config/JetBrains"), Some(home.join(".local/share/JetBrains")))
+        (home.join(".config").join(ide.vendor), Some(home.join(".local/share").join(ide.vendor)))
     };
     let base = config.clone();
     (config, move |name: &str| match &plugins {
@@ -303,7 +321,7 @@ fn jetbrains_layout(home: &Path) -> (PathBuf, impl Fn(&str) -> PathBuf) {
 
 /// The plugins folder of each installed version of the IDE, oldest first.
 fn jetbrains_dirs(ide: &JetBrains, home: &Path) -> Vec<PathBuf> {
-    let (config, plugins) = jetbrains_layout(home);
+    let (config, plugins) = jetbrains_layout(ide, home);
     let Ok(dir) = fs::read_dir(&config) else { return Vec::new() };
     let mut found: Vec<(String, String)> = dir
         .flatten()
@@ -357,7 +375,7 @@ fn jetbrains_fallbacks(ide: &JetBrains, home: &Path) -> (Vec<PathBuf>, Vec<PathB
     let (parents, inside, script) = if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local"));
         let mut parents = vec![local.join("Programs")];
-        parents.extend(std::env::var_os("ProgramFiles").map(|d| PathBuf::from(d).join("JetBrains")));
+        parents.extend(std::env::var_os("ProgramFiles").map(|d| PathBuf::from(d).join(ide.program_files)));
         (parents, vec![format!("bin/{}64.exe", ide.cli)], local.join("JetBrains/Toolbox/scripts").join(format!("{}.cmd", ide.cli)))
     } else if cfg!(target_os = "macos") {
         let script = home.join("Library/Application Support/JetBrains/Toolbox/scripts").join(ide.cli);
@@ -369,6 +387,9 @@ fn jetbrains_fallbacks(ide: &JetBrains, home: &Path) -> (Vec<PathBuf>, Vec<PathB
     };
     let mut folders: Vec<PathBuf> = parents.iter().filter_map(|p| fs::read_dir(p).ok()).flatten().flatten().map(|e| e.path()).collect();
     folders.sort_by(|a, b| b.cmp(a));
+    if let Some(f) = ide.unpacks_to.filter(|_| cfg!(target_os = "linux")) {
+        folders.extend([home.join(f), Path::new("/usr/local").join(f), Path::new("/snap").join(f).join("current")]);
+    }
     let launchers = folders.iter().flat_map(|f| inside.iter().map(move |i| f.join(i))).collect();
     (launchers, vec![script])
 }
@@ -530,7 +551,7 @@ mod tests {
         let home = &t.0;
         let idea = &JETBRAINS[0];
         assert!(jetbrains_dirs(idea, home).is_empty());
-        let (config, plugins) = jetbrains_layout(home);
+        let (config, plugins) = jetbrains_layout(idea, home);
         for name in ["IntelliJIdea2023.2", "IdeaIC2024.3", "IntelliJIdeaX", "PyCharm2025.1"] {
             fs::create_dir_all(config.join(name)).unwrap();
         }
@@ -549,6 +570,44 @@ mod tests {
         fs::write(dirs[0].join("WakaTime.jar.bak"), "").unwrap();
         fs::write(dirs[0].join("wakatime.log"), "").unwrap();
         assert_eq!(wakatime_plugins(&dirs[0]), vec![dirs[0].join("WakaTime.jar")]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn android_studio_keeps_its_settings_under_google() {
+        let t = Temp::new("as");
+        let home = &t.0;
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let (config, plugins) = jetbrains_layout(studio, home);
+        for name in ["AndroidStudio2025.1.1", "AndroidStudioPreview2026.1.1", "AndroidStudioX", "IntelliJIdea2025.1"] {
+            fs::create_dir_all(config.join(name)).unwrap();
+        }
+        fs::create_dir_all(home.join(if cfg!(target_os = "macos") { "Library/Application Support/JetBrains/IdeaIC2025.1" } else { ".config/JetBrains/IdeaIC2025.1" })).unwrap();
+        let dirs = jetbrains_dirs(studio, home);
+        assert_eq!(dirs, vec![plugins("AndroidStudio2025.1.1"), plugins("AndroidStudioPreview2026.1.1")]);
+        let linux = home.join(".local/share/Google/AndroidStudio2025.1.1");
+        let mac = home.join("Library/Application Support/Google/AndroidStudio2025.1.1/plugins");
+        assert_eq!(dirs[0], if cfg!(target_os = "macos") { mac } else { linux });
+        assert!(jetbrains_dirs(&JETBRAINS[0], home).iter().all(|d| d.to_string_lossy().contains("JetBrains")), "IntelliJ stays under JetBrains");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn android_studio_is_found_where_its_download_is_unpacked() {
+        let t = Temp::new("as-launcher");
+        let home = &t.0;
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let (launchers, _) = jetbrains_fallbacks(studio, home);
+        assert!(launchers.contains(&PathBuf::from("/usr/local/android-studio/bin/studio.sh")));
+        assert!(launchers.contains(&PathBuf::from("/snap/android-studio/current/bin/studio.sh")));
+        fs::create_dir_all(home.join("android-studio/bin")).unwrap();
+        fs::write(home.join("android-studio/bin/studio.sh"), "").unwrap();
+        let (launchers, _) = jetbrains_fallbacks(studio, home);
+        assert_eq!(launchers.into_iter().find(|p| p.is_file()), Some(home.join("android-studio/bin/studio.sh")));
+        fs::create_dir_all(home.join("idea/bin")).unwrap();
+        fs::write(home.join("idea/bin/idea.sh"), "").unwrap();
+        let (launchers, _) = jetbrains_fallbacks(&JETBRAINS[0], home);
+        assert!(!launchers.iter().any(|p| p.starts_with(home)), "only Android Studio is looked for in home");
     }
 
     #[test]

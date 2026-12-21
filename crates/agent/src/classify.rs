@@ -52,7 +52,7 @@ const EDITORS: &[&str] = &[
     "goland", "rustrover", "phpstorm", "rider", "datagrip", "godot", "godot4", "org.godotengine.godot", "idea64", "pycharm64",
     "webstorm64", "rustrover64", "clion64", "goland64", "phpstorm64", "rider64", "datagrip64",
     "notepad++", "devenv", "xcode", "com.apple.dt.xcode", "com.microsoft.vscode", "com.microsoft.vscodeinsiders",
-    "com.vscodium", "com.exafunction.windsurf", "com.google.android.studio",
+    "com.vscodium", "com.exafunction.windsurf", "com.google.android.studio", "studio64",
     // An editor with Google's agent in a side panel, like VS Code with an agent extension. On a Mac its program is
     // `Electron`, so only its bundle id names it. The Antigravity app (`antigravity`) stays an agent app.
     "antigravity-ide", "com.google.antigravity-ide",
@@ -1199,11 +1199,15 @@ mod tests {
             (9, 0, "godot_v4.3-stable_win64.exe"),
             (10, 0, "Codex.exe"),
             (11, 0, "T3 Code (Beta).exe"),
+            (12, 0, "studio64.exe"),
+            (13, 0, "Studio One.exe"),
         ]);
         assert_eq!(class_of(&f, 1, "main.rs - proj - Visual Studio Code"), Class::Editor);
         assert_eq!(class_of(&f, 2, ""), Class::Editor);
         assert_eq!(class_of(&f, 3, ""), Class::Editor);
         assert_eq!(class_of(&f, 9, ""), Class::Editor);
+        assert_eq!(class_of(&f, 12, "app \u{2013} MainActivity.kt [app.main]"), Class::Editor, "Android Studio");
+        assert_eq!(class_of(&f, 13, ""), Class::Other, "a music app named studio");
         assert_eq!(class_of(&f, 4, "Fix build - Claude Code - Claude"), Class::BrowserUnknown);
         assert_eq!(class_of(&f, 4, "Inbox"), Class::BrowserUnknown);
         assert_eq!(class_of(&f, 5, "Fix build - Claude Code - Claude"), Class::BrowserUnknown);

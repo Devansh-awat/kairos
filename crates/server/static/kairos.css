@@ -684,7 +684,7 @@ p code {
   cursor: crosshair;
 }
 
-.dial svg {
+.dial > svg {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -705,7 +705,7 @@ p code {
   justify-content: center;
   text-align: center;
   pointer-events: none;
-  padding: 0 28%;
+  padding: 0 21%;
 }
 
 .dial .mid b {
@@ -714,10 +714,58 @@ p code {
   font-variant-numeric: tabular-nums;
 }
 
+/* Fixed columns: the caption changes as the ring is hovered, and the arrows must not move with it. */
+.dial-cap {
+  display: grid;
+  grid-template-columns: 28px 112px 28px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.dial-cap span {
+  justify-self: center;
+}
+
 .dial .mid span {
   font-size: 14px;
+  line-height: 1.2;
   color: #dcd9f7;
-  margin-top: 8px;
+  white-space: nowrap;
+}
+
+.dial-step {
+  pointer-events: auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 0;
+  color: #6f66a0;
+  cursor: pointer;
+}
+
+.dial-step svg {
+  width: 6px;
+  height: 10px;
+  display: block;
+  fill: currentColor;
+}
+
+.dial-step:hover,
+.dial-step:focus-visible {
+  color: #fff;
+}
+
+.dial-step:disabled {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.dial.hovering .dial-step {
+  opacity: 0;
 }
 
 .solo {
@@ -962,6 +1010,10 @@ p code {
     max-width: 320px;
   }
 
+  .dial .mid span {
+    font-size: 13px;
+  }
+
   .rows li {
     grid-template-columns: minmax(0,1fr) auto;
   }
@@ -1106,6 +1158,18 @@ p code {
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.wk.pickable .wk-day {
+  cursor: pointer;
+}
+
+.wk.dim .wk-day {
+  opacity: .28;
+}
+
+.wk.dim .wk-day.on {
+  opacity: 1;
 }
 
 .wk .cols {

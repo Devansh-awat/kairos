@@ -19,7 +19,7 @@ mod sway;
 mod wayland_idle;
 mod x11;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kairos_core::exclude::Exclusions;
 
@@ -38,6 +38,10 @@ pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
         snap.show(fg.pid, &fg.sessions);
     }
     classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+}
+
+pub fn godot_holds(dir: &Path) -> bool {
+    crate::classify::godot_holds(&procs::ProcFs::scan(), dir)
 }
 
 pub fn spawn(mut sinks: Sinks) -> Backends {

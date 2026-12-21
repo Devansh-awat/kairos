@@ -40,17 +40,45 @@ pub fn kilo_db() -> PathBuf {
     std::env::var_os("KILO_DB").map(PathBuf::from).unwrap_or_else(|| data_home().join("kilo/kilo.db"))
 }
 
-// OpenCode desktop keeps its state in Electron's app data folder, named after the app's id, one per release channel
-// (packages/desktop/src/main/identity.ts and lifecycle/configure.ts).
 pub fn desktop_dirs() -> Vec<PathBuf> {
-    let Some(base) = dirs::config_dir() else { return Vec::new() };
-    ["ai.opencode.desktop", "ai.opencode.desktop.beta", "ai.opencode.desktop.dev"].iter().map(|id| base.join(id)).collect()
+    let mut dirs = Vec::new();
+    if let Some(base) = dirs::data_dir() {
+        dirs.extend(["rune-opencode.stable", "rune-opencode.beta", "rune-opencode"].map(|id| base.join(id)));
+    }
+    if let Some(base) = dirs::config_dir() {
+        dirs.extend(["ai.opencode.desktop", "ai.opencode.desktop.beta", "ai.opencode.desktop.dev"].map(|id| base.join(id)));
+    }
+    dirs
 }
 
 /// The folder of the tab open in OpenCode desktop. Its window shows every project and its title doesn't say which,
 /// but the app writes each window's open tab to its own store a moment after a switch (packages/app/src/shell/tabs).
 /// `None` unless every window the app has open shows the same folder, since which one is in front can't be told.
 pub fn desktop_folder(dirs: &[PathBuf]) -> Option<PathBuf> {
+    // Rune holds an exclusive lock while it runs. An old Electron profile can still be on disk after the upgrade.
+    let mut active = None;
+    for dir in dirs {
+        let db = dir.join("opencode.sqlite");
+        if !db.is_file() {
+            continue;
+        }
+        let conn = open(&db)?;
+        conn.busy_timeout(Duration::ZERO).ok()?;
+        match conn.query_row("PRAGMA schema_version", [], |_| Ok(())).map_err(|e| e.sqlite_error_code()) {
+            Ok(()) => continue,
+            Err(Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)) => continue,
+            Err(Some(rusqlite::ErrorCode::DatabaseBusy)) => {}
+            Err(_) => return None,
+        }
+        let folder = rune_folder(&db)?;
+        if active.as_ref().is_some_and(|f| *f != folder) {
+            return None;
+        }
+        active = Some(folder);
+    }
+    if active.is_some() {
+        return active;
+    }
     let mut found: Option<PathBuf> = None;
     for dir in dirs {
         let Ok(settings) = std::fs::read_to_string(dir.join("opencode.settings")) else { continue };
@@ -61,12 +89,78 @@ pub fn desktop_folder(dirs: &[PathBuf]) -> Option<PathBuf> {
         }
         let conn = open(&dir.join("drafts.sqlite"))?;
         for id in ids {
-            let folder = window_folder(&conn, id)?;
+            let folder = window_folder(&conn, id, false)?;
             if found.as_ref().is_some_and(|f| *f != folder) {
                 return None;
             }
             found = Some(folder);
         }
+    }
+    found
+}
+
+fn rune_folder(db: &Path) -> Option<PathBuf> {
+    use std::cell::RefCell;
+    use std::io::Read;
+
+    // Focus checks every three seconds. Don't copy an unchanged store each time. Windows can leave both
+    // file times unchanged while SQLite reuses pages in the WAL, so compare the log itself.
+    type Tab = (Stamp, blake3::Hash, Option<PathBuf>);
+    thread_local! { static LAST: RefCell<HashMap<PathBuf, Tab>> = RefCell::default(); }
+    let wal = db.with_file_name("opencode.sqlite-wal");
+    let before = stamp(db);
+    if before[0].0.saturating_add(before[1].0) > 64 * 1024 * 1024 || (1..32).contains(&before[1].0) {
+        return None;
+    }
+    // A TRUNCATE checkpoint leaves an empty WAL. All the committed state is then in the main file.
+    let (latest, size) = if before[1].0 == 0 { (db, before[0].0) } else { (wal.as_path(), before[1].0) };
+    let fingerprint = |path: &Path| {
+        let file = std::fs::File::open(path).ok()?;
+        Some(blake3::Hasher::new().update_reader(file.take(size + 1)).ok()?.finalize())
+    };
+    let hash = fingerprint(latest)?;
+    if let Some(folder) = LAST.with_borrow(|tabs| {
+        let (stamp, log, folder) = tabs.get(db)?;
+        (*stamp == before && *log == hash).then(|| folder.clone())
+    }) {
+        return folder;
+    }
+    let mut tmp = tempfile::Builder::new();
+    tmp.prefix("kairos-opencode-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = tmp.tempdir().ok()?;
+    let copy = dir.path().join("opencode.sqlite");
+    let log = dir.path().join("opencode.sqlite-wal");
+    for (from, to, (len, _)) in [(db, &copy, before[0]), (wal.as_path(), &log, before[1])] {
+        let mut file = std::fs::File::open(from).ok()?.take(len + 1);
+        let mut target = std::fs::File::create(to).ok()?;
+        if std::io::copy(&mut file, &mut target).ok()? != len || (from == latest && fingerprint(to)? != hash) {
+            return None;
+        }
+    }
+    // SQLite reads up to the last complete commit. Discard a copy made across a checkpoint.
+    if stamp(db) != before || fingerprint(latest)? != hash {
+        return None;
+    }
+    let conn = open(&copy)?;
+    let folder = rune_window(&conn);
+    LAST.with_borrow_mut(|tabs| tabs.insert(db.to_owned(), (before, hash, folder.clone())));
+    folder
+}
+
+fn rune_window(conn: &Connection) -> Option<PathBuf> {
+    let ids: String = conn.query_row("SELECT value FROM state WHERE name = 'opencode.settings' AND key = 'windowIds'", [], |r| r.get(0)).ok()?;
+    let mut found = None;
+    for id in serde_json::from_str::<Vec<String>>(&ids).ok()? {
+        let folder = window_folder(conn, &id, true)?;
+        if found.as_ref().is_some_and(|f| *f != folder) {
+            return None;
+        }
+        found = Some(folder);
     }
     found
 }
@@ -94,13 +188,35 @@ pub fn tui_folder(db: &Path, since_ms: i64) -> Option<PathBuf> {
 }
 
 // Only tabs on the app's own server: a folder on another machine says nothing about this one.
-fn window_folder(conn: &Connection, id: &str) -> Option<PathBuf> {
+fn window_folder(conn: &Connection, id: &str, rune: bool) -> Option<PathBuf> {
     let name = format!("opencode.window.{id}.dat");
     let get = |key: &str| -> Option<Value> {
         let v: String = conn.query_row("SELECT value FROM state WHERE name = ?1 AND key = ?2", params![name, key], |r| r.get(0)).ok()?;
         serde_json::from_str(&v).ok()
     };
-    let key = get("tabs.recent")?["key"].as_str()?.to_string();
+    let recent = get("tabs.recent")?;
+    let key = recent["key"].as_str()?;
+    // Home keeps the key of the last tab visited.
+    if rune {
+        let url = get("lastActiveUrl")?;
+        let page = url.as_str()?;
+        if let Some(draft) = key.strip_prefix("draft:") {
+            if page != format!("/new-session?draftId={draft}") {
+                return None;
+            }
+        } else {
+            let route = key.split_once('\n')?.1;
+            // A subagent opens in its parent's tab. The page and the tab still have to be on the same server.
+            if let Some(child) = recent["routeSessionId"].as_str() {
+                let (base, _) = route.rsplit_once("/session/")?;
+                if child.is_empty() || page != format!("{base}/session/{child}") {
+                    return None;
+                }
+            } else if page != route {
+                return None;
+            }
+        }
+    }
     let folder = match key.strip_prefix("draft:") {
         Some(draft) => {
             let tabs = get("tabs")?;
@@ -110,7 +226,7 @@ fn window_folder(conn: &Connection, id: &str) -> Option<PathBuf> {
         None => {
             let (server, _) = key.split_once('\n')?;
             (server == "sidecar").then_some(())?;
-            get("tabs.info")?[&key]["directory"].as_str()?.to_string()
+            get("tabs.info")?[key]["directory"].as_str()?.to_string()
         }
     };
     Some(PathBuf::from(folder))
@@ -164,6 +280,7 @@ struct MsgRow {
     agent: Option<String>,
     text: Option<String>,
     app: bool,
+    wake: bool,
 }
 
 struct PartRow {
@@ -233,8 +350,16 @@ impl Schema {
             }
         };
         let mut st = c.prepare(sql)?;
-        let rows = st.query_map([cursor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.collect()
+        let rows = st.query_map([cursor], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1).ok().flatten(), r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok(session) => out.push(session),
+                Err(rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::Utf8Error(..)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 
     // T3 Code names a thread or writes a commit message in a session of its own, titled "T3 Code generate...", which
@@ -295,15 +420,16 @@ impl Schema {
             Schema::Legacy => {
                 "SELECT id, time_created, json_extract(data, '$.role') = 'user', json_extract(data, '$.time.completed'),
                     json_extract(data, '$.finish'), COALESCE(json_type(data, '$.error') = 'object', 0),
-                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0
+                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0, 0
                  FROM message WHERE session_id = ?1 AND time_created >= ?2 ORDER BY time_created, id"
             }
             Schema::V2 { .. } => {
                 "SELECT id, time_created, type = 'user', json_extract(data, '$.time.completed'),
                     json_extract(data, '$.finish'), COALESCE(json_type(data, '$.error') = 'object', 0),
                     json_extract(data, '$.model.id'), json_extract(data, '$.agent'), json_extract(data, '$.text'),
-                    COALESCE(json_type(data, '$.metadata') = 'object', 0)
-                 FROM session_message WHERE session_id = ?1 AND type IN ('user', 'assistant') AND time_created >= ?2
+                    COALESCE(json_type(data, '$.metadata') = 'object', 0), type = 'synthetic'
+                 FROM session_message WHERE session_id = ?1 AND time_created >= ?2
+                    AND (type IN ('user', 'assistant') OR (type = 'synthetic' AND json_extract(data, '$.text') LIKE '<background-result%'))
                  ORDER BY seq"
             }
         };
@@ -320,6 +446,7 @@ impl Schema {
                 agent: r.get(7).ok().flatten(),
                 text: r.get(8).ok().flatten(),
                 app: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                wake: r.get::<_, i64>(10).unwrap_or(0) != 0,
             })
         })?;
         rows.collect()
@@ -368,6 +495,8 @@ struct Msg {
     user: bool,
     // Sent from OpenCode's own app (desktop, or `opencode web`): only its composer gives a message `metadata`, the TUI never does.
     app: bool,
+    // OpenCode handing the agent a background subagent's result.
+    wake: bool,
     created: i64,
     sent: Option<i64>,
     text: String,
@@ -413,6 +542,7 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
         msgs.push(Msg {
             user: r.user,
             app: r.app,
+            wake: r.wake,
             created: r.created,
             sent,
             text: r.text.unwrap_or_default(),
@@ -456,6 +586,44 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
     }
     msgs.retain(|m| !m.user || !m.text.trim().is_empty());
     msgs
+}
+
+fn reply(unit: &[Msg], from: i64, after: Option<i64>, sid: &str, cwd: &Option<PathBuf>) -> Found {
+    let activity = unit.iter().filter(|m| !m.wake).map(|m| m.completed.unwrap_or(m.created)).max().unwrap_or(from);
+    let end = after.map_or(activity, |a| activity.min(a));
+    // On Windows opencode 1 names a file with backslashes in the tool call and with slashes in its patch part.
+    let files: BTreeSet<String> = unit.iter().flat_map(|m| &m.files).map(|f| f.replace('\\', "/")).collect();
+    Found {
+        ts: secs(end),
+        cwd: cwd.clone(),
+        kind: Kind::ReplyDone {
+            session: sid.to_string(),
+            reply_words: unit.iter().map(|m| m.words).sum(),
+            tools: unit.iter().map(|m| m.tools.len()).sum(),
+            files_changed: files.len(),
+            model: unit.iter().rev().find_map(|m| m.model.clone()),
+        },
+    }
+}
+
+fn finished(unit: &[Msg]) -> bool {
+    unit.iter().rev().find(|m| !m.wake).is_some_and(|m| m.errored || (m.completed.is_some() && m.finish.as_deref() != Some("tool-calls")))
+}
+
+// A background subagent's result reaches the agent as a message of its own. Once the turn has answered, what the agent
+// does with it is a turn of its own from that message, as Claude Code's and Antigravity's wake-ups are. Before that it
+// is part of the turn.
+fn woken(unit: &[Msg]) -> Vec<&[Msg]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for k in 0..unit.len() {
+        if unit[k].wake && finished(&unit[start..k]) {
+            parts.push(&unit[start..k]);
+            start = k;
+        }
+    }
+    parts.push(&unit[start..]);
+    parts
 }
 
 // opencode 2.2 names the file `path` (it was `filePath`), counts each file an edit or patch changed in `metadata.files`,
@@ -524,13 +692,15 @@ fn written_twice(first: &Msg, second: &Msg) -> bool {
     first.text == second.text && second.created - first.created <= 1000
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Progress {
     u: i64,
     started: bool,
     done: bool,
     w: i64,
     wid: String,
+    // The last wake-up reported as a turn of its own.
+    woke: i64,
 }
 
 pub struct OpenCode {
@@ -567,8 +737,7 @@ impl OpenCode {
         OpenCode { name, harness, db, since: None, cursor: 0, progress: HashMap::new(), health: super::Health::default(), read: None }
     }
 
-    fn replay(&mut self, sid: &str, cwd: Option<PathBuf>, version: Option<String>, msgs: &[Msg], since: i64, out: &mut Vec<Found>) {
-        let st = self.progress.entry(sid.to_string()).or_default();
+    fn replay(&self, st: &mut Progress, sid: &str, cwd: Option<PathBuf>, version: Option<String>, msgs: &[Msg], since: i64, out: &mut Vec<Found>) {
         let all: Vec<usize> = (0..msgs.len()).filter(|&i| msgs[i].user).collect();
         // opencode 2.4 has written one prompt as two messages a millisecond apart, so the second is the same prompt.
         let users: Vec<usize> = (0..all.len())
@@ -577,10 +746,12 @@ impl OpenCode {
             .collect();
         for (n, &i) in users.iter().enumerate() {
             let next = users.get(n + 1).copied();
-            let (u, unit) = (&msgs[i], &msgs[i + 1..next.unwrap_or(msgs.len())]);
+            let u = &msgs[i];
             if u.created <= since || u.created < st.u {
                 continue;
             }
+            let parts = woken(&msgs[i + 1..next.unwrap_or(msgs.len())]);
+            let (unit, wakes) = (parts[0], &parts[1..]);
             if u.created > st.u {
                 *st = Progress { u: u.created, w: st.w, wid: std::mem::take(&mut st.wid), ..Progress::default() };
                 let (words, pasted) = prompt_stats(&u.text);
@@ -611,60 +782,71 @@ impl OpenCode {
                     });
                 }
             }
-            let finished =
-                unit.last().is_some_and(|m| m.errored || (m.completed.is_some() && m.finish.as_deref() != Some("tool-calls")));
-            if (next.is_some() || finished) && !st.done {
+            let after = wakes.first().map(|w| w[0].created).or(next.map(|j| msgs[j].created));
+            if (after.is_some() || finished(unit)) && !st.done {
                 st.done = true;
-                let activity = unit.iter().map(|m| m.completed.unwrap_or(m.created)).max().unwrap_or(u.created);
-                let end = next.map_or(activity, |j| activity.min(msgs[j].created));
-                // On Windows opencode 1 names a file with backslashes in the tool call and with slashes in its patch part.
-                let files: BTreeSet<String> = unit.iter().flat_map(|m| &m.files).map(|f| f.replace('\\', "/")).collect();
-                out.push(Found {
-                    ts: secs(end),
-                    cwd: cwd.clone(),
-                    kind: Kind::ReplyDone {
-                        session: sid.to_string(),
-                        reply_words: unit.iter().map(|m| m.words).sum(),
-                        tools: unit.iter().map(|m| m.tools.len()).sum(),
-                        files_changed: files.len(),
-                        model: unit.iter().rev().find_map(|m| m.model.clone()),
-                    },
-                });
+                out.push(reply(unit, u.created, after, sid, &cwd));
+            }
+            for (k, part) in wakes.iter().enumerate() {
+                let woke = part[0].created;
+                if woke <= st.woke {
+                    continue;
+                }
+                let after = wakes.get(k + 1).map(|w| w[0].created).or(next.map(|j| msgs[j].created));
+                let answered = part.iter().any(|m| m.words > 0 || !m.tools.is_empty());
+                // OpenCode asks again when the agent answers with nothing, so it isn't done until it says something.
+                if !(after.is_some() || (answered && finished(part))) {
+                    break;
+                }
+                st.woke = woke;
+                if answered {
+                    out.push(Found { ts: secs(woke), cwd: cwd.clone(), kind: Kind::AgentStart { session: sid.to_string() } });
+                    out.push(reply(part, woke, after, sid, &cwd));
+                }
             }
         }
     }
 
-    fn work(&mut self, c: &Connection, schema: Schema, sid: &str, cwd: Option<&Path>, since: i64, out: &mut Vec<Found>) -> rusqlite::Result<()> {
-        let st = self.progress.entry(sid.to_string()).or_default();
-        let from = if st.w > 0 { st.w } else { since };
-        for r in schema.work(c, sid, from)? {
+    fn session(&mut self, c: &Connection, schema: Schema, (sid, dir, child): (String, Option<String>, bool), since: i64, out: &mut Vec<Found>) -> rusqlite::Result<()> {
+        if schema.side_job(c, &sid) {
+            return Ok(());
+        }
+        let cwd = dir.map(PathBuf::from);
+        let mut st = self.progress.get(&sid).cloned().unwrap_or_default();
+        // Finish the fallible reads before reporting anything or advancing this session.
+        let work = schema.work(c, &sid, if st.w > 0 { st.w } else { since })?;
+        if !child {
+            let from = st.u.max(since);
+            let msgs = build(schema.messages(c, &sid, from)?, schema.parts(c, &sid, from)?);
+            self.health.read += msgs.len() as u64;
+            self.replay(&mut st, &sid, cwd.clone(), schema.version(c, &sid), &msgs, since, out);
+        }
+        for r in work {
             if r.end <= since || (r.end, r.id.as_str()) <= (st.w, st.wid.as_str()) {
                 continue;
             }
             (st.w, st.wid) = (r.end, r.id.clone());
-            tool_work(secs(r.start), secs(r.end), cwd, sid, &r.tool, &r.state, out);
+            tool_work(secs(r.start), secs(r.end), cwd.as_deref(), &sid, &r.tool, &r.state, out);
         }
+        self.progress.insert(sid, st);
         Ok(())
     }
 
     fn scan(&mut self, c: &Connection, schema: Schema, since: i64, out: &mut Vec<Found>) -> rusqlite::Result<()> {
         let (_, updated) = schema.baseline(c)?;
-        let mut read = 0;
-        for (sid, dir, child) in schema.touched(c, self.cursor)? {
-            if schema.side_job(c, &sid) {
-                continue;
+        let mut result = Ok(());
+        for session in schema.touched(c, self.cursor)? {
+            if let Err(e) = self.session(c, schema, session, since, out) {
+                // A locked database would make every session wait for the same timeout.
+                if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
+                    return Err(e);
+                }
+                result = Err(e);
             }
-            let cwd = dir.map(PathBuf::from);
-            if !child {
-                let from = self.progress.get(&sid).map_or(since, |p| p.u.max(since));
-                let msgs = build(schema.messages(c, &sid, from)?, schema.parts(c, &sid, from)?);
-                read += msgs.len() as u64;
-                self.replay(&sid, cwd.clone(), schema.version(c, &sid), &msgs, since, out);
-            }
-            self.work(c, schema, &sid, cwd.as_deref(), since, out)?;
         }
+        // Keep failed sessions in the next scan. Successful ones resume at their own offsets.
+        result?;
         self.cursor = self.cursor.max(updated.unwrap_or(0));
-        self.health.read += read;
         Ok(())
     }
 }
@@ -707,7 +889,6 @@ impl Source for OpenCode {
         };
         if self.scan(&c, schema, since, &mut out).is_err() {
             self.health.unreadable += 1;
-            out.clear();
         } else {
             self.read = Some((files, at));
         }
@@ -719,9 +900,15 @@ impl Source for OpenCode {
         let sessions: Map<String, Value> = self
             .progress
             .iter()
-            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid })))
+            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid, "k": p.woke })))
             .collect();
         json!({ "since": self.since, "cursor": self.cursor, "sessions": sessions })
+    }
+
+    fn start_at(&mut self, t: f64) {
+        let ms = (t * 1000.0) as i64;
+        self.since = Some(ms);
+        self.cursor = ms;
     }
 
     fn restore(&mut self, state: &Value) {
@@ -740,6 +927,8 @@ impl Source for OpenCode {
                     done: p.get("d").and_then(Value::as_bool).unwrap_or(false),
                     w: p.get("w").and_then(Value::as_i64).unwrap_or(0),
                     wid: p.get("wid").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    // Saved before wake-ups were turns of their own: the turn in flight may have counted them already.
+                    woke: p.get("k").and_then(Value::as_i64).unwrap_or(i64::MAX),
                 },
             );
         }
@@ -833,6 +1022,13 @@ mod tests {
                     .execute("INSERT OR REPLACE INTO message VALUES (?1, ?2, ?3, ?3, ?4)", params![id, sid, at, data])
                     .unwrap();
             }
+        }
+
+        fn synthetic(&self, sid: &str, id: &str, at: i64, text: &str) {
+            let data = json!({ "text": text, "time": { "created": at } }).to_string();
+            self.c
+                .execute("INSERT INTO session_message VALUES (?1, ?2, 'synthetic', ?3, ?3, ?3, ?4)", params![id, sid, at, data])
+                .unwrap();
         }
 
         fn touch(&self, id: &str, at: i64, data: &str) {
@@ -990,6 +1186,94 @@ mod tests {
         assert!(again.poll().is_empty());
         db.user("s1", "m6", 3_000_000, "now add a test for the parser");
         assert_eq!(names(&again.poll()), ["prompt"]);
+    }
+
+    const WAKE: &str = r#"<background-result kind="subagent" id="t1">The helper is in sub.py.</background-result>"#;
+
+    fn reply(f: &Found) -> (f64, usize) {
+        match f.kind {
+            Kind::ReplyDone { reply_words, .. } => (f.ts, reply_words),
+            ref k => panic!("{k:?}"),
+        }
+    }
+
+    // OpenCode 2.6: the turn answers while its subagent works in the background, the subagent's result wakes the agent,
+    // and an empty answer gets OpenCode's "no visible output" nudge.
+    fn wake_flow(db: Db) {
+        history(&db);
+        let (mut early, mut late) = (OpenCode::new(db.path.clone()), OpenCode::new(db.path.clone()));
+        assert!(early.poll().is_empty() && late.poll().is_empty());
+        db.user("s1", "m3", 2_000_000, "please write a main program and have a helper made");
+        db.assistant("s1", "m4", 2_000_100, None);
+        db.tool("s1", "m4", 1, 2_001_000, "task", None);
+        db.finish("m4", 2_000_100, 2_002_000, "tool-calls");
+        db.assistant("s1", "m5", 2_002_100, None);
+        db.text("s1", "m5", 1, 2_003_000, "Done. main.py is written and the helper is in sub.py.");
+        db.finish("m5", 2_002_100, 2_010_000, "stop");
+        let out = early.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        assert_eq!(reply(&out[2]), (2010.0, 10));
+
+        db.synthetic("s1", "m6", 2_020_000, WAKE);
+        db.assistant("s1", "m7", 2_020_100, None);
+        db.finish("m7", 2_020_100, 2_021_000, "stop");
+        db.synthetic("s1", "m8", 2_021_500, "Your previous response had no visible output. Continue and produce a visible response.");
+        assert!(early.poll().is_empty(), "an empty answer isn't the end, OpenCode asks again");
+        db.assistant("s1", "m9", 2_021_600, None);
+        db.text("s1", "m9", 1, 2_022_000, "All set, the helper returns hello.");
+        db.finish("m9", 2_021_600, 2_023_000, "stop");
+        let out = early.poll();
+        assert_eq!(names(&out), ["agent_start", "reply_done"]);
+        assert_eq!(out[0].ts, 2020.0);
+        assert_eq!(reply(&out[1]), (2023.0, 6), "the wake-up is its own reply");
+        assert!(early.poll().is_empty());
+
+        let out = late.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "agent_start", "reply_done"]);
+        assert_eq!([reply(&out[2]), reply(&out[4])], [(2010.0, 10), (2023.0, 6)], "the same whenever it's read");
+
+        let mut again = OpenCode::new(db.path.clone());
+        again.restore(&early.state());
+        db.synthetic("s1", "m10", 2_030_000, WAKE);
+        db.user("s1", "m11", 2_040_000, "thanks");
+        assert_eq!(names(&again.poll()), ["prompt"], "a wake-up the agent doesn't answer is nothing");
+    }
+
+    #[test]
+    fn a_background_result_after_the_reply_is_a_turn_of_its_own() {
+        wake_flow(Db::new("v2-wake", true));
+        wake_flow(Db::rows("rows-wake"));
+    }
+
+    #[test]
+    fn a_background_result_before_the_reply_is_part_of_the_turn() {
+        let db = Db::rows("wake-mid");
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        assert!(src.poll().is_empty());
+        db.user("s1", "m3", 2_000_000, "make a helper and wait for it");
+        db.assistant("s1", "m4", 2_000_100, None);
+        db.tool("s1", "m4", 1, 2_001_000, "task", None);
+        db.finish("m4", 2_000_100, 2_002_000, "tool-calls");
+        db.synthetic("s1", "m5", 2_003_000, WAKE);
+        db.assistant("s1", "m6", 2_003_100, None);
+        db.text("s1", "m6", 1, 2_004_000, "The helper is ready.");
+        db.finish("m6", 2_003_100, 2_005_000, "stop");
+        let out = src.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        assert_eq!(reply(&out[2]), (2005.0, 4));
+    }
+
+    #[test]
+    fn a_store_found_late_reads_what_came_after_it_was_last_seen_missing() {
+        let db = Db::new("late", true);
+        history(&db);
+        db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+        let mut src = OpenCode::new(db.path.clone());
+        src.start_at(1_500.0);
+        let out = src.poll();
+        assert_eq!(names(&out), ["prompt"]);
+        assert_eq!(out[0].ts, 2000.0);
     }
 
     #[test]
@@ -1166,6 +1450,68 @@ mod tests {
         db.msg("s1", "m5", 2_000_300, r#"{"role":"assistant","agent":"compaction","time":{"created":2000300,"completed":2000400},"finish":"stop"}"#);
         db.user("child", "c1", 2_002_000, "look into the parser module");
         db.assistant("child", "c2", 2_002_100, Some((2_003_000, "stop")));
+        assert!(src.poll().is_empty());
+    }
+
+    #[test]
+    fn a_bad_session_row_does_not_block_the_other_sessions() {
+        let db = Db::new("bad-session-row", true);
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        assert!(src.poll().is_empty());
+
+        db.c.execute("INSERT INTO session_v2 (id, parent_id, directory) VALUES ('bad', NULL, X'FF')", []).unwrap();
+        db.user("bad", "b1", 2_000_000, "prompt in bad dir session");
+        db.c.execute("INSERT INTO session_v2 (id, parent_id, directory) VALUES (X'FF', NULL, '/w/x')", []).unwrap();
+        db.c.execute(
+            "INSERT INTO session_message VALUES ('x1', X'FF', 'user', 2000500, 2000500, 2000500, '{\"text\":\"bad id\"}')",
+            [],
+        )
+        .unwrap();
+        db.session("s2", None);
+        db.user("s2", "m3", 2_001_000, "please fix the failing parser test now");
+
+        let out = src.poll();
+        let prompts: Vec<(&str, Option<&Path>)> = out
+            .iter()
+            .filter_map(|f| match &f.kind {
+                Kind::Prompt { session, .. } => Some((session.as_str(), f.cwd.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prompts, [("bad", None), ("s2", Some(Path::new("/w/p")))]);
+        assert!(src.poll().is_empty());
+    }
+
+    #[test]
+    fn a_failed_work_read_does_not_consume_the_turn() {
+        let db = Db::rows("retry");
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        src.poll();
+        let before = src.state();
+        db.user("s1", "m3", 2_000_000, "change the file");
+        db.assistant("s1", "m4", 2_000_100, Some((2_002_000, "stop")));
+        db.add_part("s1", "m4", 1, 2_001_000, json!({
+            "type": "tool", "name": "write", "id": "one", "state": { "status": "completed" },
+            "time": { "created": 2_000_200, "completed": "bad timestamp" }
+        }));
+        assert!(src.poll().is_empty());
+        assert_eq!(src.health().unreadable, 1);
+        assert_eq!(src.state(), before);
+        db.session("s2", None);
+        db.user("s2", "m5", 2_004_000, "an unrelated prompt");
+        db.assistant("s2", "m6", 2_004_100, Some((2_005_000, "stop")));
+        let healthy = src.poll();
+        assert_eq!(names(&healthy), ["prompt", "reply_done"]);
+        assert!(healthy.iter().all(|f| f.kind.session() == Some("s2")));
+        assert_eq!(src.health().unreadable, 1);
+        let saved = src.state();
+        let mut src = OpenCode::new(db.path.clone());
+        src.restore(&saved);
+        assert!(src.poll().is_empty());
+        db.c.execute("UPDATE session_part SET data = json_set(data, '$.time.completed', 2001000) WHERE message_id = 'm4'", []).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start", "reply_done"]);
         assert!(src.poll().is_empty());
     }
 
@@ -1429,6 +1775,63 @@ mod tests {
             self.set(id, "tabs.info", Value::Object(info));
             self.set(id, "tabs.recent", json!({ "key": key }));
         }
+    }
+
+    #[test]
+    fn rune_reads_the_open_tab_while_the_app_owns_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Desktop::new("old", &["w1"]);
+        old.window("w1", "sidecar", "/w/old");
+        let dirs = [dir.path().to_owned(), old.0.clone()];
+        let db = dir.path().join("opencode.sqlite");
+        let app = Connection::open(&db).unwrap();
+        app.execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = WAL;
+             CREATE TABLE state (name TEXT, key TEXT, value TEXT, PRIMARY KEY (name, key));
+             INSERT INTO state VALUES ('opencode.settings', 'windowIds', '[\"one\"]');"
+        ).unwrap();
+        let set = |key: &str, v: Value| {
+            app.execute("INSERT OR REPLACE INTO state VALUES ('opencode.window.one.dat', ?1, ?2)", params![key, v.to_string()]).unwrap();
+        };
+        set("tabs.recent", json!({"key":"draft:d"}));
+        set("tabs", json!([{"type":"draft","draftID":"d","server":"sidecar","directory":"/w/new"}]));
+        set("lastActiveUrl", json!("/new-session?draftId=d"));
+        assert_eq!(desktop_folder(&dirs), Some(PathBuf::from("/w/new")));
+        assert_eq!(desktop_folder(&dirs), Some(PathBuf::from("/w/new")));
+        app.execute_batch("PRAGMA wal_checkpoint(RESTART)").unwrap();
+        let size = stamp(&db)[1].0;
+        set("lastActiveUrl", json!("/"));
+        assert_eq!(stamp(&db)[1].0, size);
+        assert_eq!(desktop_folder(&dirs), None);
+        let page = "/server/c2lkZWNhcg/session/ses_a";
+        let key = format!("sidecar\n{page}");
+        set("lastActiveUrl", json!(page));
+        set("tabs.recent", json!({"key":key}));
+        set("tabs.info", json!({(key.clone()):{"directory":"/w/other"}}));
+        assert_eq!(desktop_folder(&dirs), Some(PathBuf::from("/w/other")));
+        app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert_eq!(stamp(&db)[1].0, 0);
+        assert_eq!(desktop_folder(&dirs), Some(PathBuf::from("/w/other")));
+        set("lastActiveUrl", json!("/server/c2lkZWNhcg/session/ses_child"));
+        assert_eq!(desktop_folder(&dirs), None);
+        set("tabs.recent", json!({"key":key, "routeSessionId":"ses_child"}));
+        assert_eq!(desktop_folder(&dirs), Some(PathBuf::from("/w/other")));
+        set("lastActiveUrl", json!("/server/remote/session/ses_child"));
+        assert_eq!(desktop_folder(&dirs), None);
+        set("lastActiveUrl", json!("/server/c2lkZWNhcg/session/ses_child"));
+        app.execute("UPDATE state SET value = '[\"one\",\"two\"]' WHERE key = 'windowIds'", []).unwrap();
+        assert_eq!(desktop_folder(&dirs), None);
+        drop(app);
+        assert_eq!(desktop_folder(&dirs), Some(PathBuf::from("/w/old")));
+    }
+
+    #[test]
+    fn broken_inactive_profile_does_not_hide_the_open_tab() {
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::write(bad.path().join("opencode.sqlite"), b"broken database file").unwrap();
+        let old = Desktop::new("working", &["w1"]);
+        old.window("w1", "sidecar", "/w/project");
+        assert_eq!(desktop_folder(&[bad.path().to_owned(), old.0.clone()]), Some(PathBuf::from("/w/project")));
     }
 
     #[test]

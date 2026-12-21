@@ -21,14 +21,76 @@
       testing: 'testing',
       terminal: 'in the terminal',
     };
+    const TODAY_CAPTION = 'focus time today';
     const SVG_NS = 'http://www.w3.org/2000/svg';
     const svg = document.getElementById('dial');
     const timeEl = document.getElementById('dial-b');
     const captionEl = document.getElementById('dial-s');
-    const defaultCaption = captionEl.textContent;
+    const agentLine = document.getElementById('agentline');
+    const prevBtn = document.getElementById('dial-prev');
+    const nextBtn = document.getElementById('dial-next');
     let minuteKinds;
     let clockOffset;
     let hovering = false;
+
+    function isPast() {
+      return !!snapshot.day;
+    }
+
+    function currentDialIso() {
+      const d = document.getElementById('dates');
+      return isPast() ? snapshot.day.date : (d ? d.dataset.today : '');
+    }
+
+    function renderAgentLine() {
+      if (!agentLine) return;
+      const b = document.createElement('b');
+      if (isPast()) {
+        b.textContent = snapshot.day.agent;
+        agentLine.replaceChildren('Your agents ran ', b, ' that day');
+      } else {
+        b.dataset.live = 'agent';
+        b.textContent = snapshot.agent;
+        agentLine.replaceChildren('Your agents ran ', b, ' today');
+      }
+    }
+
+    function syncWeek() {
+      const wk = document.getElementById('wk');
+      if (!wk) return;
+      const picked = isPast() ? snapshot.day.date : '';
+      const days = wk.querySelectorAll('.wk-day');
+      const hasPicked = !!picked && Array.from(days).some((day) => day.dataset.day === picked);
+      wk.classList.toggle('dim', hasPicked);
+      days.forEach((day) => {
+        day.classList.toggle('on', hasPicked && day.dataset.day === picked);
+      });
+    }
+
+    function syncArrows() {
+      const d = document.getElementById('dates');
+      if (!d || !prevBtn || !nextBtn) return;
+      const iso = currentDialIso();
+      const noPrev = iso <= d.dataset.start;
+      const noNext = iso >= d.dataset.today;
+      if (noPrev && document.activeElement === prevBtn && !noNext) nextBtn.focus();
+      if (noNext && document.activeElement === nextBtn && !noPrev) prevBtn.focus();
+      prevBtn.disabled = noPrev;
+      nextBtn.disabled = noNext;
+    }
+
+    function centerText() {
+      return isPast() ? snapshot.day.total : snapshot.today;
+    }
+
+    function centerCaption() {
+      return isPast() ? snapshot.day.label : TODAY_CAPTION;
+    }
+
+    function dialLabel() {
+      const when = isPast() ? snapshot.day.label : 'Today';
+      return `${when} as a pixel clock. Colored cells are focus time, by kind of work.`;
+    }
 
     function addSvg(name, attrs) {
       const node = document.createElementNS(SVG_NS, name);
@@ -72,7 +134,8 @@
     }
 
     function draw() {
-      const now = nowHours();
+      const past = isPast();
+      const now = past ? 24 : nowHours();
       svg.textContent = '';
 
       for (let y = 0; y < 25; y++) {
@@ -120,14 +183,16 @@
         }
       }
 
-      const nowAngle = (Math.min(now, 23.99) / 24) * Math.PI * 2;
-      addSvg('rect', {
-        x: Math.round(12 + Math.sin(nowAngle) * 12) + 0.15,
-        y: Math.round(12 - Math.cos(nowAngle) * 12) + 0.15,
-        width: 0.7,
-        height: 0.7,
-        fill: '#fff',
-      });
+      if (!past) {
+        const nowAngle = (Math.min(now, 23.99) / 24) * Math.PI * 2;
+        addSvg('rect', {
+          x: Math.round(12 + Math.sin(nowAngle) * 12) + 0.15,
+          y: Math.round(12 - Math.cos(nowAngle) * 12) + 0.15,
+          width: 0.7,
+          height: 0.7,
+          fill: '#fff',
+        });
+      }
     }
 
     function showHour(hour) {
@@ -135,7 +200,7 @@
       const hours = Math.floor(hour);
       const minutes = Math.floor((hour - hours) * 60);
       timeEl.textContent = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
-      captionEl.textContent = hour > nowHours()
+      captionEl.textContent = !isPast() && hour > nowHours()
         ? 'later today'
         : kind ? `focus time, ${LABELS[kind]}` : 'no focus time';
     }
@@ -147,41 +212,75 @@
         if (!day) return;
         day.title = bar.title;
         day.className = `wk-day${bar.today ? ' now' : ''}`;
+        if (day.hasAttribute('data-day')) day.dataset.day = bar.day;
         day.querySelector('.l').textContent = bar.label;
         day.querySelector('.f').style.height = `${bar.focus}%`;
         const agent = day.querySelector('.a');
         if (agent) agent.style.height = `${bar.agent}%`;
       });
+      syncWeek();
     }
 
-    function apply(next) {
-      load(next);
+    function updateStats(next) {
       document.querySelectorAll('[data-live]').forEach((el) => {
-        const value = snapshot[el.dataset.live];
+        const value = next[el.dataset.live];
         if (typeof value === 'string') el.textContent = value;
       });
-      if (!hovering) timeEl.textContent = snapshot.today;
-      renderWeek(snapshot.bars);
+      renderWeek(next.bars);
+    }
+
+    function renderDial(next) {
+      load(next);
+      box.setAttribute('aria-label', dialLabel());
+      if (!hovering) {
+        timeEl.textContent = centerText();
+        captionEl.textContent = centerCaption();
+      }
+      renderAgentLine();
+      syncWeek();
+      syncArrows();
       draw();
+    }
+
+    function applyLive(next) {
+      updateStats(next);
+      if (isPast()) {
+        clockOffset = next.now * 1000 - Date.now();
+        return;
+      }
+      renderDial(next);
     }
 
     load(snapshot);
     draw();
+    syncArrows();
 
     box.addEventListener('pointermove', (e) => {
+      if (e.target.closest('.dial-step')) {
+        if (hovering) {
+          hovering = false;
+          box.classList.remove('hovering');
+          timeEl.textContent = centerText();
+          captionEl.textContent = centerCaption();
+        }
+        return;
+      }
       const rect = box.getBoundingClientRect();
       let angle = Math.atan2(e.clientX - rect.left - rect.width / 2, -(e.clientY - rect.top - rect.height / 2));
       if (angle < 0) angle += Math.PI * 2;
       hovering = true;
+      box.classList.add('hovering');
       showHour((angle / (Math.PI * 2)) * 24);
     });
     box.addEventListener('pointerleave', () => {
       hovering = false;
-      timeEl.textContent = snapshot.today;
-      captionEl.textContent = defaultCaption;
+      box.classList.remove('hovering');
+      timeEl.textContent = centerText();
+      captionEl.textContent = centerCaption();
     });
 
     setInterval(() => {
+      if (isPast()) return;
       if (nowHours() >= 24) location.reload();
       else draw();
     }, 30000);
@@ -190,7 +289,7 @@
       const source = new EventSource('/me/live');
       source.addEventListener('snapshot', (e) => {
         try {
-          apply(JSON.parse(e.data));
+          applyLive(JSON.parse(e.data));
         } catch {
           // A bad event leaves the page as it was.
         }
@@ -200,9 +299,11 @@
       };
       addEventListener('pagehide', () => source.close());
     }
+
+    return { render: renderDial, iso: currentDialIso };
   }
 
-  function datePicker() {
+  function datePicker(dial) {
     const $ = (id) => document.getElementById(id);
     const parse = (s) => {
       const [y, m, d] = s.split('-').map(Number);
@@ -210,6 +311,10 @@
     };
     const pad = (n) => String(n).padStart(2, '0');
     const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const shiftIso = (s, delta) => {
+      const [y, m, d] = s.split('-').map(Number);
+      return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+    };
     let mode = 'day';
     let anchor = null;
     let hover = null;
@@ -217,6 +322,7 @@
     let secs = {};
     let max = 0;
     let seq = 0;
+    let pendingDay = null;
 
     function human(s) {
       const m = Math.round(s / 60);
@@ -232,7 +338,8 @@
     }
 
     // Swaps in the same page for the new dates, so the dial and scroll position stay put.
-    async function go(url) {
+    async function go(url, keepPending) {
+      if (!keepPending) pendingDay = null;
       const n = ++seq;
       ['boxes', 'tokboxes'].forEach((id) => $(id) && $(id).classList.add('loading'));
       try {
@@ -240,16 +347,37 @@
         if (!res.ok) throw new Error(String(res.status));
         const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
         if (n !== seq) return;
+        pendingDay = null;
         const parts = ['days', 'dates', 'boxes', 'tokdays', 'tokboxes'].map((id) => [$(id), doc.getElementById(id)]);
         if (parts.slice(0, 3).some(([, fresh]) => !fresh)) throw new Error('not the same page');
         if (parts.slice(3).some(([old, fresh]) => !old !== !fresh)) throw new Error('the token stats changed');
         const refocus = $('dates').contains(document.activeElement);
         parts.forEach(([old, fresh]) => old && old.replaceWith(fresh));
         if (refocus) $('pick').focus();
+        const freshSnap = doc.getElementById('snap');
+        if (dial && freshSnap) {
+          try {
+            dial.render(JSON.parse(freshSnap.textContent));
+          } catch {
+            // Leave the current dial as it was.
+          }
+        }
         history.replaceState(null, '', url);
       } catch {
         location.href = url;
       }
+    }
+
+    function step(delta) {
+      const d = $('dates');
+      if (!d || !dial) return;
+      const base = pendingDay || dial.iso();
+      let next = shiftIso(base, delta);
+      if (next < d.dataset.start) next = d.dataset.start;
+      if (next > d.dataset.today) next = d.dataset.today;
+      if (next === base) return;
+      pendingDay = next;
+      go(`${d.dataset.path}?from=${next}&to=${next}`, true);
     }
 
     function pick(a, b) {
@@ -324,6 +452,11 @@
       const t = e.target;
       const path = e.composedPath();
       if (!path.includes($('cal')) && !path.includes($('pick'))) closeCal();
+      const stepBtn = t.closest('#dial-prev, #dial-next');
+      if (stepBtn) {
+        if (!stepBtn.disabled) step(stepBtn.id === 'dial-prev' ? -1 : 1);
+        return;
+      }
       if (t.closest('#pick')) {
         if ($('cal').hidden) openCal();
         else closeCal();
@@ -336,7 +469,7 @@
         go(chip.getAttribute('href'));
         return;
       }
-      const bar = t.closest('#days div[data-day], #tokdays div[data-day]');
+      const bar = t.closest('#days div[data-day], #tokdays div[data-day], #wk .wk-day[data-day]');
       if (bar) {
         const d = parse(bar.dataset.day);
         pick(d, d);
@@ -380,14 +513,21 @@
       if (e.key === 'Escape' && !$('cal').hidden) {
         closeCal();
         $('pick').focus();
+      } else if (
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+        e.target.closest && e.target.closest('.dial-step')
+      ) {
+        e.preventDefault();
+        step(e.key === 'ArrowLeft' ? -1 : 1);
       }
     });
   }
 
   const box = document.getElementById('dialbox');
   const snapEl = document.getElementById('snap');
-  if (box && snapEl) dashboard(box, snapEl);
-  if (document.getElementById('dates')) datePicker();
+  const dial = box && snapEl ? dashboard(box, snapEl) : null;
+  if (document.getElementById('dates')) datePicker(dial);
 
   document.querySelectorAll('.heat').forEach((heat) => {
     heat.scrollLeft = heat.scrollWidth;

@@ -991,6 +991,24 @@ fn in_the_codex_app(t0: f64, front: App, shows: Option<&str>, typing: u32) -> Ve
 }
 
 #[test]
+fn antigravity_in_a_window_without_a_project_needs_a_matching_sender_and_recent_input() {
+    let app = App::AntigravityApp;
+    let typing = |front, sender, active| {
+        let mut events = in_the_codex_app(0.0, front, None, active);
+        for e in &mut events {
+            if let Kind::Prompt { via, .. } = &mut e.kind {
+                *via = sender;
+            }
+        }
+        secs_by(&Rule::CURRENT.apply(&events), CreditClass::Typing, Some("o/r"))
+    };
+    assert_eq!(typing(app, Some(app), 100), 60.0);
+    assert_eq!(typing(app, None, 100), 0.0);
+    assert_eq!(typing(App::CodexApp, Some(app), 100), 0.0);
+    assert_eq!(typing(app, Some(app), 90), 0.0);
+}
+
+#[test]
 fn v9_a_prompt_typed_in_an_agent_app_fits_its_window_whatever_project_it_shows() {
     for shows in [None, Some("x/y")] {
         let events = in_the_codex_app(0.0, App::CodexApp, shows, 100);

@@ -6,23 +6,24 @@ use std::time::Duration;
 use kairos_core::event::{App, Class, Event, Kind, Testing};
 
 use crate::browser::BrowserState;
-use crate::classify::{agent_app, is_opencode_desktop, runs_children};
+use crate::classify::{agent_app, runs_children};
 use crate::exclusions::Excluded;
 use crate::frames::{self, Place, Target};
+use crate::godot;
 use crate::platform::{self, Foreground};
 use crate::watch::Watch;
 use crate::{now, Msg};
 
 const RECHECK: Duration = Duration::from_secs(15);
 // An agent or a dev server started in the terminal or editor in front changes its class without changing the window,
-// and OpenCode desktop changes project when another tab opens.
+// and a desktop agent can switch projects in the same window.
 const RECHECK_HOST: Duration = Duration::from_secs(3);
 
-pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>) {
-    thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded));
+pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>, godot: godot::Handle) {
+    thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded, godot));
 }
 
-fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded) {
+fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded, godot: godot::Handle) {
     let mut current: Option<Foreground> = None;
     let mut last: Option<(Class, Option<String>, Option<App>, Option<Testing>)> = None;
     let mut recheck = RECHECK;
@@ -55,6 +56,9 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                         Place::Unknown => c.class = Class::Making,
                     }
                 }
+                if let Some(dir) = &c.godot_project {
+                    godot.saw(dir.clone());
+                }
                 if let Some(p) = &c.project {
                     frames::note_root(&p.root, &p.id);
                 }
@@ -68,7 +72,8 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     testing: c.testing,
                     since: now(),
                 }));
-                if runs_children(&c.app, &fg.wclass) || is_opencode_desktop(&c.app, &fg.wclass) {
+                let app = agent_app(&c.app, &fg.wclass);
+                if runs_children(&c.app, &fg.wclass) || matches!(app, Some(App::OpencodeDesktop | App::AntigravityApp)) {
                     recheck = RECHECK_HOST;
                 }
                 if let Some(p) = &c.project {
@@ -78,7 +83,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 }
                 match (c.class, browser.current(&c.app)) {
                     (Class::BrowserUnknown, Some(tab)) => (tab.class, tab.project, None, (tab.class == Class::Testing).then_some(Testing::Localhost)),
-                    (Class::AgentApp, _) => (Class::AgentApp, c.project.map(|p| p.id), agent_app(&c.app, &fg.wclass), None),
+                    (Class::AgentApp, _) => (Class::AgentApp, c.project.map(|p| p.id), app, None),
                     (class, _) => (class, c.project.map(|p| p.id), None, c.testing),
                 }
             }

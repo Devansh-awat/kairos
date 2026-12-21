@@ -246,6 +246,30 @@ fn is_editor<P: Procs>(p: &P, name: &str, wclass: &str, pid: u32) -> bool {
             }))
 }
 
+/// An app off the list is a terminal when it runs a shell on a terminal device that isn't its own (one it was started
+/// from): a terminal nobody listed, or one built into another app. Terminal's `login` sits between it and its shell.
+fn runs_a_shell<P: Procs>(p: &P, pid: u32) -> bool {
+    let own = p.tty(pid);
+    p.tree().descendants(pid).into_iter().take_while(|&(_, d)| d <= 2).any(|(c, d)| {
+        let shell = is_one_of(SHELLS, &p.name(c)) || is_one_of(SHELLS, &p.comm(c));
+        let placed = d == 1 || p.tree().parent(c).is_some_and(|up| p.name(up) == "login");
+        shell && placed && p.tty(c).is_some_and(|t| Some(t) != own)
+    })
+}
+
+/// Whether the window is a terminal's: a console window, a listed terminal, or another app that runs a shell. Browsers,
+/// editors (whose built-in terminals are their own) and agent apps run shells too and stay what they are.
+pub fn is_terminal_window<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str) -> bool {
+    let lower = wclass.to_lowercase();
+    wclass == CONSOLE_WINDOW
+        || is_terminal(name, &lower)
+        || (!is_browser(name, &lower)
+            && !is_agent_app(name, &lower)
+            && name != "claude"
+            && !is_editor(p, name, &lower, pid)
+            && runs_a_shell(p, pid))
+}
+
 /// Terminals and editors are classed by the processes they run, which can change while the window stays in front.
 pub fn runs_children(name: &str, wclass: &str) -> bool {
     let lower = wclass.to_lowercase();
@@ -643,23 +667,26 @@ pub struct Classified {
     pub project: Option<Project>,
     pub app: String,
     pub testing: Option<Testing>,
+    /// A terminal's window, listed or not: frames never takes a picture of one.
+    pub terminal: bool,
 }
 
 pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &Exclusions) -> Classified {
     let app = p.name(pid);
     let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None) };
-    let (class, project) = classify_parts(p, pid, &app, wclass, title, &g);
+    let terminal = is_terminal_window(p, pid, &app, wclass);
+    let (class, project) = classify_parts(p, pid, &app, wclass, title, terminal, &g);
     if g.hit.get() {
-        return Classified { class: Class::Other, project: None, app, testing: None };
+        return Classified { class: Class::Other, project: None, app, testing: None, terminal };
     }
     let testing = if class == Class::Testing { g.tested.get() } else { None };
-    Classified { class, project, app, testing }
+    Classified { class, project, app, testing, terminal }
 }
 
-fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, g: &Guard) -> (Class, Option<Project>) {
+fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, terminal: bool, g: &Guard) -> (Class, Option<Project>) {
     let console = wclass == CONSOLE_WINDOW;
     let wclass = wclass.to_lowercase();
-    if console || is_terminal(name, &wclass) {
+    if terminal {
         return classify_terminal(p, pid, console, title, g);
     }
     if is_browser(name, &wclass) {
@@ -703,11 +730,12 @@ mod tests {
         tree: Tree,
         procs: HashMap<u32, (&'static str, Option<PathBuf>, Vec<String>)>,
         exes: HashMap<u32, PathBuf>,
+        ttys: HashMap<u32, u64>,
     }
 
     impl Fake {
         fn new(list: &[(u32, u32, &'static str)]) -> Fake {
-            let mut f = Fake { tree: Tree::default(), procs: HashMap::new(), exes: HashMap::new() };
+            let mut f = Fake { tree: Tree::default(), procs: HashMap::new(), exes: HashMap::new(), ttys: HashMap::new() };
             for &(pid, ppid, name) in list {
                 f.tree.insert(pid, ppid);
                 f.procs.insert(pid, (name, None, Vec::new()));
@@ -722,6 +750,11 @@ mod tests {
 
         fn exe(mut self, pid: u32, file: &Path) -> Fake {
             self.exes.insert(pid, file.to_path_buf());
+            self
+        }
+
+        fn tty(mut self, pid: u32, dev: u64) -> Fake {
+            self.ttys.insert(pid, dev);
             self
         }
 
@@ -752,6 +785,10 @@ mod tests {
 
         fn cmdline(&self, pid: u32) -> Vec<String> {
             self.procs.get(&pid).map(|p| p.2.clone()).unwrap_or_default()
+        }
+
+        fn tty(&self, pid: u32) -> Option<u64> {
+            self.ttys.get(&pid).copied()
         }
     }
 
@@ -1179,6 +1216,45 @@ mod tests {
         assert_eq!(class(7, "com.apple.finder"), Class::Other);
         assert_eq!(class(10, "com.apple.Terminal"), Class::Terminal);
         assert_eq!(class(20, "dev.warp.Warp-Stable"), Class::AgentTerminal);
+    }
+
+    #[test]
+    fn an_unlisted_app_running_a_shell_on_its_own_device_is_a_terminal() {
+        let dir = repo("unlisted");
+        let f = Fake::new(&[
+            (10, 0, "VorssaintDeveloper"),
+            (11, 10, "zsh"),
+            (12, 11, "claude"),
+            (13, 10, "perl"),
+            (20, 0, "SomeApp"),
+            (21, 20, "zsh"),
+            (30, 0, "Code"),
+            (31, 30, "zsh"),
+            (40, 0, "Notes"),
+            (41, 40, "zsh"),
+            (50, 0, "Notes"),
+            (51, 50, "helper"),
+            (52, 51, "zsh"),
+        ])
+        .tty(11, 1)
+        .tty(12, 1)
+        .cwd(21, &dir)
+        .tty(21, 2)
+        .tty(20, 2)
+        .tty(31, 3)
+        .tty(41, 4)
+        .cwd(41, &dir)
+        .tty(52, 5)
+        .cwd(52, &dir);
+        let got = |pid, wclass| {
+            let c = classify_with(&f, pid, wclass, "");
+            (c.class, c.terminal)
+        };
+        assert_eq!(got(10, "com.vorssaint.utils.dev"), (Class::AgentTerminal, true));
+        assert_eq!(got(40, "com.apple.Notes"), (Class::Terminal, true));
+        assert_eq!(got(20, ""), (Class::Other, false), "started from a terminal, its shell is on the same device");
+        assert_eq!(got(30, "com.microsoft.VSCode"), (Class::Editor, false), "an editor's own terminal");
+        assert_eq!(got(50, "com.apple.Notes"), (Class::Other, false), "a shell under a helper is the helper's");
     }
 
     #[test]

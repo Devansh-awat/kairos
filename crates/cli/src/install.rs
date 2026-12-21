@@ -908,31 +908,6 @@ mod onpath {
         add_in(dir, &home, &shell, cfg!(target_os = "macos"), std::env::var_os("PATH"))
     }
 
-    /// Adds the line `line` gives for each of this shell's startup files (true for fish), and returns the files changed.
-    pub fn add_line(line: &dyn Fn(bool) -> String) -> Result<Vec<PathBuf>> {
-        let home = dirs::home_dir().context("cannot find your home folder")?;
-        let mut changed = Vec::new();
-        for (file, fish) in gen::startup_files(&std::env::var("SHELL").unwrap_or_default(), &home, cfg!(target_os = "macos")) {
-            let content = read(&file)?;
-            let Some(text) = gen::rc_add(&content, &line(fish)) else { continue };
-            fs::create_dir_all(file.parent().context("bad startup file")?)?;
-            let mut out = fs::OpenOptions::new().create(true).append(true).open(&file).with_context(|| format!("opening {}", file.display()))?;
-            out.write_all(text[content.len()..].as_bytes()).with_context(|| format!("writing {}", file.display()))?;
-            changed.push(file);
-        }
-        Ok(changed)
-    }
-
-    pub fn remove_line(line: &dyn Fn(bool) -> String) -> Result<()> {
-        let home = dirs::home_dir().context("cannot find your home folder")?;
-        for (file, fish) in gen::all_startup_files(&home) {
-            let Some(text) = gen::rc_remove(&read(&file)?, &line(fish)) else { continue };
-            let done = if text.is_empty() { fs::remove_file(&file) } else { replace(&file, &text) };
-            done.with_context(|| format!("updating {}", file.display()))?;
-        }
-        Ok(())
-    }
-
     pub fn remove(dir: &Path) -> Result<()> {
         let home = dirs::home_dir().context("cannot find your home folder")?;
         remove_in(dir, &home)
@@ -940,8 +915,6 @@ mod onpath {
 }
 
 pub use os::{autostart, restart};
-#[cfg(not(windows))]
-pub use onpath::{add_line, remove_line};
 
 /// `kairos start`: starts kairosd the way this device normally runs it, unless it already runs.
 pub fn start_now(args: &[String]) -> Result<()> {
@@ -1127,10 +1100,6 @@ pub fn install(args: &[String]) -> Result<()> {
     os::stop();
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     place(&me, &dir.join(exe("kairos")))?;
-    #[cfg(unix)]
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && kairos_core::remote::load().is_empty() {
-        crate::remote::offer();
-    }
     let daemon = dir.join(exe("kairosd"));
     place(&daemon_src, &daemon)?;
     let started = os::enable(&daemon, env.desktop)?;
@@ -1256,8 +1225,6 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     os::stop();
     os::disable()?;
     remove_desktop_integration();
-    #[cfg(unix)]
-    crate::remote::remove_all();
     if let Err(e) = onpath::remove(&dir) {
         println!("Could not take Kairos off your PATH ({e:#}).");
     }

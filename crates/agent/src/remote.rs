@@ -1,10 +1,8 @@
-//! A terminal window here that runs `kairos ssh` or `kairos mosh` shows a session on another machine (see
-//! `kairos_core::remote`). Its local process tree ends at ssh or mosh-client, so while it is in front the machine is asked,
-//! over one shared ssh connection, which programs the session runs: the login's own, or the tmux pane its tmux client
-//! shows. The answer is classed like a local terminal's processes, with folders in the copy of the home kept here (`sync`).
-
-// Remote sessions are unix-only: on Windows nothing calls in here.
-#![cfg_attr(windows, allow(dead_code))]
+//! A terminal window here whose ssh or mosh-client is connected to a machine in remotes.json shows a session there
+//! (see `kairos_core::remote`). Its local process tree ends at ssh or mosh-client, so while it is in front the machine is
+//! asked, over one shared ssh connection and away from the focus thread, which programs the session runs: the login's
+//! own, or the tmux pane its tmux client shows. The answer is classed like a local terminal's processes, with folders in
+//! the copy of the home kept here (`sync`).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -15,7 +13,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kairos_core::remote::{self, is_link, Remote};
+use kairos_core::remote::{self, Remote};
 use kairos_core::sources::wsl::Wsl;
 use kairos_core::sources::{claude, codex, Source};
 
@@ -23,28 +21,132 @@ use crate::classify::{normalize, Procs, Tree};
 
 /// The window the session's processes hang under.
 pub const ROOT: u32 = 0;
-// The focus tracker looks again every few seconds while a terminal is in front: each look asks the machine once.
+// The focus tracker looks again every few seconds while a terminal is in front: each look asks the machine at most once.
 const FRESH: Duration = Duration::from_secs(2);
 // A machine that didn't answer (down, or a session still logging in) is asked again after this long.
 const FAILED: Duration = Duration::from_secs(10);
+// A window not looked at for this long is forgotten.
+const FORGET: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(8);
 
-// Runs on the machine with the link as $1. Finds the login the link names: the topmost process with it below sshd or
-// mosh-server (which some packages run as mosh-server.real). A tmux server started from the login has it too, but hangs
-// under init, so its panes don't count. Then prints the processes the login shows, top first.
+/// A login on a machine in remotes.json, as a terminal here shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Session {
+    pub remote: String,
+    pub select: Select,
+}
+
+/// How the machine finds the login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Select {
+    /// The ssh login whose SSH_CONNECTION has this client port.
+    Tcp(u16),
+    /// The mosh-server on this UDP port.
+    Udp(u16),
+    /// The login whose terminal took keys last: ssh through a mux (ControlMaster) has no connection of its own, and a
+    /// router or jump host changes the port the machine sees.
+    Typed,
+}
+
+impl Select {
+    fn arg(self) -> String {
+        match self {
+            Select::Tcp(p) => format!("tcp:{p}"),
+            Select::Udp(p) => format!("udp:{p}"),
+            Select::Typed => "typed".into(),
+        }
+    }
+}
+
+/// The session the process `name` (ssh or mosh-client) with `args` (program first) and local TCP `port` shows, when it's
+/// connected to a machine in remotes.json. ssh's config says where a host name goes, so both are asked for theirs.
+pub fn session(name: &str, args: &[String], port: Option<u16>) -> Option<Session> {
+    let (dest, select) = match name {
+        "ssh" => (args.get(1..)?.to_vec(), port.map_or(Select::Typed, Select::Tcp)),
+        // mosh starts mosh-client as `mosh-client "-# <mosh's arguments> |" IP PORT`.
+        "mosh-client" => match args {
+            [_, hash, _, udp] => (mosh_host(hash)?, Select::Udp(udp.parse().ok()?)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let to = endpoint(&dest)?;
+    let r = remote::load().into_iter().find(|r| endpoint(std::slice::from_ref(&r.ssh)).as_ref() == Some(&to))?;
+    Some(Session { remote: r.name, select })
+}
+
+/// The host mosh was given, from the arguments it passes mosh-client.
+fn mosh_host(hash: &str) -> Option<Vec<String>> {
+    const TAKES_VALUE: &[&str] = &["-p", "--port", "--ssh", "--server", "--client", "--predict", "--family", "--bind-server", "--experimental-remote-ip"];
+    let words: Vec<&str> = hash.strip_prefix("-# ")?.strip_suffix(" |")?.split_whitespace().collect();
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        if *w == "--" {
+            return words.get(i + 1).map(|h| vec![h.to_string()]);
+        }
+        if w.starts_with('-') {
+            i += if TAKES_VALUE.contains(w) { 2 } else { 1 };
+            continue;
+        }
+        return Some(vec![w.to_string()]);
+    }
+    None
+}
+
+type Endpoint = (String, String, String);
+static ENDPOINTS: Mutex<Vec<(Vec<String>, Option<Endpoint>)>> = Mutex::new(Vec::new());
+
+/// The user, host and port ssh would connect to with `args`, from its own reading of its config (`ssh -G`, which
+/// connects to nothing). Asked once for each command line.
+fn endpoint(args: &[String]) -> Option<Endpoint> {
+    if let Some((_, e)) = ENDPOINTS.lock().ok()?.iter().find(|(a, _)| a == args) {
+        return e.clone();
+    }
+    let out = ssh().arg("-G").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok();
+    let text = out.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let value = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ').map(str::to_lowercase));
+    let e = (|| Some((value("user")?, value("hostname")?, value("port")?)))();
+    let mut all = ENDPOINTS.lock().ok()?;
+    if all.len() > 256 {
+        all.clear();
+    }
+    all.push((args.to_vec(), e.clone()));
+    e
+}
+
+// Runs on the machine with $1: tcp:PORT, udp:PORT or typed. Finds the login: the process an sshd or mosh-server (which
+// some packages run as mosh-server.real) started, for tcp the ssh login whose SSH_CONNECTION has that client port, for udp
+// the one under the mosh-server on that port, and otherwise (or when none matches) the one whose terminal was read last.
+// Then prints the processes the login shows, top first: its own, or a tmux client's pane.
 // ponytail: only tmux's default socket is asked; a client started with -L or -S shows its login's processes instead.
 const PROBE: &str = r#"
-L=$1 R=
-H=" $(grep -lzx "KAIROS_LINK=$L" /proc/[0-9]*/environ 2>/dev/null | tr -dc '0-9\n' | tr '\n' ' ') "
-for p in $H; do
-  q=$p
-  while q=$(sed 's/.*) [A-Z] \([0-9]*\).*/\1/' /proc/$q/stat 2>/dev/null) && [ "${q:-0}" -gt 1 ]; do
-    case $(cat /proc/$q/comm) in sshd*|mosh-server*) R=$p; break 2;; esac
-    case " $H " in *" $q "*) continue 2;; esac
+S=$1 R=
+T=$(ps -e -o pid=,ppid=,comm=)
+L=$(printf '%s\n' "$T" | awk '{c[$1]=$3; p[$1]=$2} END{for (i in p) if (c[p[i]] ~ /^(sshd|mosh-server)/) print i, p[i], c[p[i]]}')
+case $S in
+tcp:*)
+  for l in $(printf '%s\n' "$L" | awk '$3 ~ /^sshd/ {print $1}'); do
+    { tr '\0' '\n' </proc/$l/environ; } 2>/dev/null | grep -q "^SSH_CONNECTION=[^ ]* ${S#tcp:} " && { R=$l; break; }
+  done;;
+udp:*)
+  P=$(printf ':%04X' "${S#udp:}")
+  I=$(awk -v p="$P" 'substr($2, length($2) - 4) == p {print $10}' /proc/net/udp /proc/net/udp6 2>/dev/null)
+  for x in $(printf '%s\n' "$L" | awk '$3 ~ /^mosh-server/ {print $1 ":" $2}'); do
+    for i in $I; do
+      ls -l /proc/${x#*:}/fd 2>/dev/null | grep -q "socket:\[$i\]" && { R=${x%:*}; break 2; }
+    done
+  done;;
+esac
+if [ -z "$R" ]; then
+  B=0
+  for l in $(printf '%s\n' "$L" | awk '{print $1}'); do
+    t=$(readlink /proc/$l/fd/0 2>/dev/null)
+    case $t in /dev/pts/*) ;; *) continue;; esac
+    a=$(stat -c %X "$t" 2>/dev/null) || continue
+    [ "$a" -gt "$B" ] && { B=$a; R=$l; }
   done
-done
+fi
 [ -n "$R" ] || exit 0
-T=$(ps -e -o pid=,ppid=)
 under() { printf '%s\n' "$T" | awk -v r="$1" '{k[$2]=k[$2]" "$1} END{q=r; o=r; while(q!=""){n=split(q,a," "); q=""; for(i=1;i<=n;i++){m=split(k[a[i]],c," "); for(j=1;j<=m;j++){o=o" "c[j]; q=q" "c[j]}}} print o}'; }
 S=$(under "$R")
 C=$(tmux list-clients -F '#{client_pid} #{pane_pid}' 2>/dev/null)
@@ -118,44 +220,77 @@ impl Procs for Shown {
     fn cmdline(&self, pid: u32) -> Vec<String> {
         self.procs.get(&pid).map(|p| p.args.clone()).unwrap_or_default()
     }
+
+    // ssh from the machine to a third one is that machine's business.
+    fn session(&self, _pid: u32) -> Option<Session> {
+        None
+    }
 }
 
-type Seen = Vec<(String, Instant, Option<Shown>)>;
-static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+struct Asked {
+    at: Option<Instant>,
+    looked: Instant,
+    shown: Option<Shown>,
+    asking: bool,
+}
 
-/// What the session `link` shows, asking the machines in remotes.json in turn.
-pub fn shown(link: &str) -> Option<Shown> {
-    if !is_link(link) {
-        return None;
-    }
-    {
-        let mut seen = SEEN.lock().ok()?;
-        seen.retain(|(_, at, _)| at.elapsed() < FAILED);
-        if let Some((_, at, s)) = seen.iter().find(|(l, ..)| l == link) {
-            if s.is_none() || at.elapsed() < FRESH {
-                return s.clone();
-            }
+static ASKED: Mutex<Vec<(Session, Asked)>> = Mutex::new(Vec::new());
+
+/// What the session shows, as last heard. The machine is asked on a thread of its own, so a slow or unreachable machine
+/// never holds up the focus tracker: until it first answers, the window shows nothing.
+pub fn shown(s: &Session) -> Option<Shown> {
+    let mut asked = ASKED.lock().ok()?;
+    asked.retain(|(_, a)| a.asking || a.looked.elapsed() < FORGET);
+    let i = match asked.iter().position(|(k, _)| k == s) {
+        Some(i) => i,
+        None => {
+            asked.push((s.clone(), Asked { at: None, looked: Instant::now(), shown: None, asking: false }));
+            asked.len() - 1
         }
+    };
+    let a = &mut asked[i].1;
+    a.looked = Instant::now();
+    let wait = if a.shown.is_some() { FRESH } else { FAILED };
+    if !a.asking && a.at.is_none_or(|t| t.elapsed() >= wait) {
+        a.asking = true;
+        let s = s.clone();
+        thread::spawn(move || {
+            let r = remote::load().into_iter().find(|r| r.name == s.remote);
+            let got = r.and_then(|r| ask(&r, s.select).and_then(|text| Shown::parse(&r, &text)));
+            if let Ok(mut asked) = ASKED.lock() {
+                if let Some((_, a)) = asked.iter_mut().find(|(k, _)| *k == s) {
+                    *a = Asked { at: Some(Instant::now()), looked: a.looked, shown: got, asking: false };
+                }
+            }
+        });
     }
-    let got = remote::load().iter().find_map(|r| ask(r, link).and_then(|text| Shown::parse(r, &text)));
-    let mut seen = SEEN.lock().ok()?;
-    seen.retain(|(l, ..)| l != link);
-    seen.push((link.to_string(), Instant::now(), got.clone()));
-    got
+    a.shown.clone()
 }
 
-fn ask(r: &Remote, link: &str) -> Option<String> {
-    run(r, PROBE.as_bytes(), &[link], TIMEOUT).map(|b| String::from_utf8_lossy(&b).into_owned())
+fn ask(r: &Remote, select: Select) -> Option<String> {
+    run(r, PROBE.as_bytes(), &[&select.arg()], TIMEOUT).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// ssh, with no console window on Windows.
+fn ssh() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("ssh");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    cmd
 }
 
 /// Runs `script` with sh on the machine with `args`, and returns what it printed if it finished in time.
 fn run(r: &Remote, script: &[u8], args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut cmd = ssh();
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5"]);
     // Its own shared connection, so a look costs one round trip and doesn't depend on the person's ssh config. Socket
     // paths are capped near 104 bytes and macOS's temp folder is long, so it's in /tmp, apart for each local user (%i).
-    let control = "ControlPath=/tmp/kairos-%i-%C";
-    let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ControlMaster=auto", "-o", control])
-        .args(["-o", "ControlPersist=600", "--", &r.ssh, "sh", "-s", "--"])
+    // Windows' ssh can't share one, so each look there signs in again.
+    #[cfg(unix)]
+    cmd.args(["-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/kairos-%i-%C", "-o", "ControlPersist=600"]);
+    let mut child = cmd
+        .args(["--", &r.ssh, "sh", "-s", "--"])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -312,14 +447,6 @@ pub fn readers() -> Vec<Box<dyn Source>> {
     out
 }
 
-/// The link of a process started by `kairos ssh` or `kairos mosh`, read from its environment.
-pub fn link_in_env(env: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Option<String> {
-    let key = format!("{}=", remote::LINK);
-    env.into_iter().find_map(|e| {
-        let v = e.as_ref().strip_prefix(key.as_bytes())?;
-        std::str::from_utf8(v).ok().filter(|v| is_link(v)).map(String::from)
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -418,10 +545,27 @@ mod tests {
     }
 
     #[test]
-    fn links_come_from_the_environment_and_must_look_like_one() {
-        let good = "0123456789abcdef01234567";
-        assert_eq!(link_in_env([format!("KAIROS_LINK={good}"), "HOME=/x".into()]), Some(good.into()));
-        assert_eq!(link_in_env(["KAIROS_LINK=$(reboot)"]), None);
-        assert_eq!(link_in_env(["HOME=/x"]), None);
+    fn mosh_client_names_the_host_mosh_was_given() {
+        assert_eq!(mosh_host("-# oracle |"), Some(vec!["oracle".into()]));
+        assert_eq!(mosh_host("-# --ssh=ssh -p 2222 -p 60001 ada@box --no-init |"), Some(vec!["ada@box".into()]));
+        assert_eq!(mosh_host("-# --predict always -- box tmux a |"), Some(vec!["box".into()]));
+        assert_eq!(mosh_host("oracle"), None);
+    }
+
+    #[test]
+    fn only_ssh_and_mosh_client_show_a_session() {
+        assert_eq!(session("bash", &["bash".into()], Some(22)), None);
+        assert_eq!(session("mosh-client", &["mosh-client".into(), "x".into()], None), None);
+    }
+
+    // Logins on this machine stand in for the server's: the probe looks for one that sshd started.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_answers_nothing_for_a_port_no_login_has() {
+        let mut sh = Command::new("sh");
+        sh.args(["-s", "--", "udp:1"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = sh.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(PROBE.replace("if [ -z \"$R\" ]; then", "if false; then").as_bytes()).unwrap();
+        assert!(child.wait_with_output().unwrap().stdout.is_empty());
     }
 }

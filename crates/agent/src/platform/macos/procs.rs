@@ -29,12 +29,16 @@ impl LibProc {
 
 /// When the terminal device was last read.
 pub fn tty_atime(dev: u64) -> Option<f64> {
-    // SAFETY: devname returns null or a NUL-terminated name in a static buffer, copied right away (one caller thread).
-    let name = unsafe { libc::devname(libc::dev_t::try_from(dev).ok()?, libc::S_IFCHR) };
-    if name.is_null() {
-        return None;
-    }
-    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    static DEVNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let name = {
+        let _one = DEVNAME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: devname returns null or a NUL-terminated name in a static buffer, copied before the lock is let go.
+        let name = unsafe { libc::devname(libc::dev_t::try_from(dev).ok()?, libc::S_IFCHR) };
+        if name.is_null() {
+            return None;
+        }
+        unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    };
     let meta = std::fs::metadata(Path::new("/dev").join(name)).ok().filter(|m| m.rdev() == dev)?;
     crate::platform::ttys::secs(meta.accessed().ok()?)
 }

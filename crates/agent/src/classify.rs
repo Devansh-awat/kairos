@@ -252,46 +252,81 @@ fn is_editor<P: Procs>(p: &P, name: &str, wclass: &str, pid: u32) -> bool {
             }))
 }
 
+/// Whether a window is a terminal's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Terminal {
+    Yes,
+    /// An app off the list whose shell didn't take the last keystroke: its other windows may be what's used.
+    Untyped,
+    No,
+    /// A browser, an editor or an agent app: no shell makes it one.
+    Never,
+}
+
+impl Terminal {
+    /// Its window can turn into a terminal's, or stop being one, while it stays in front.
+    pub fn has_shell(self) -> bool {
+        matches!(self, Terminal::Yes | Terminal::Untyped)
+    }
+}
+
 /// An app off the list is a terminal when it runs a shell on a terminal device that isn't its own (one it was started
 /// from): a terminal nobody listed, or one built into another app. Terminal's `login` sits between it and its shell.
-/// The shell must have taken the last keystroke, or an app with a shell tucked away would count while its other windows
-/// are used.
 #[cfg(unix)]
-fn runs_a_shell<P: Procs>(p: &P, pid: u32) -> bool {
+fn runs_a_shell<P: Procs>(p: &P, pid: u32) -> Terminal {
     let own = p.tty(pid);
-    p.tree().descendants(pid).into_iter().take_while(|&(_, d)| d <= 2).any(|(c, d)| {
+    let shells = p.tree().descendants(pid).into_iter().take_while(|&(_, d)| d <= 2).filter_map(|(c, d)| {
         let shell = is_one_of(SHELLS, &p.name(c)) || is_one_of(SHELLS, &p.comm(c));
         let placed = d == 1 || p.tree().parent(c).is_some_and(|up| p.name(up) == "login");
-        shell && placed && p.tty(c).is_some_and(|t| Some(t) != own && p.typed_into(t))
-    })
+        p.tty(c).filter(|&t| shell && placed && Some(t) != own)
+    });
+    shells.fold(Terminal::No, |is, tty| if is == Terminal::Yes || p.typed_into(tty) { Terminal::Yes } else { Terminal::Untyped })
 }
 
 /// Windows doesn't report terminal devices: only listed terminals and console windows count there.
 #[cfg(windows)]
-fn runs_a_shell<P: Procs>(_p: &P, _pid: u32) -> bool {
-    false
+fn runs_a_shell<P: Procs>(_p: &P, _pid: u32) -> Terminal {
+    Terminal::No
 }
 
-/// The window that has the keyboard, given the topmost normal window and the big panels floating above it (macOS): a
-/// terminal's panel (`keys`: the app's terminal took the last keystroke) when the normal window in front isn't the same
-/// app's. When it is, the keys may have gone to that window instead (typing in an app makes it the active one, its
-/// window on top), so the normal window keeps it.
+/// Which window has the keyboard, given the topmost normal window and the big panels floating above it (macOS).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn panel_in_front(normal: Option<(u32, u64)>, panels: &[(u32, u64)], keys: impl Fn(u32) -> bool) -> Option<(u32, u64)> {
-    panels.iter().copied().find(|&(pid, _)| normal.is_none_or(|(n, _)| n != pid) && keys(pid)).or(normal)
+#[derive(Default)]
+pub struct PanelFocus {
+    under: Option<u32>,
+    since: f64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl PanelFocus {
+    /// A terminal's panel (`keys`: the app's terminal took the last keystroke, at `key_at`) when the normal window in
+    /// front isn't the same app's. When it is, the keys may have gone to that window instead (typing in an app makes it
+    /// the active one, its window on top). Keys from before the app underneath came to the front don't count either: they
+    /// may have gone to the panel's app while its own window was there.
+    pub fn front(&mut self, normal: Option<(u32, u64)>, panels: &[(u32, u64)], now: f64, key_at: Option<f64>, keys: impl Fn(u32) -> bool) -> Option<(u32, u64)> {
+        let app = normal.map(|(pid, _)| pid);
+        if app != self.under {
+            (self.under, self.since) = (app, now);
+        }
+        if key_at.is_none_or(|at| at <= self.since) {
+            return normal;
+        }
+        panels.iter().copied().find(|&(pid, _)| Some(pid) != app && keys(pid)).or(normal)
+    }
 }
 
 /// Whether the window is a terminal's: a console window, a listed terminal, or another app that runs a shell. Browsers,
 /// editors (whose built-in terminals are their own) and agent apps run shells too and stay what they are.
-pub fn is_terminal_window<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str) -> bool {
-    let lower = wclass.to_lowercase();
-    wclass == CONSOLE_WINDOW
-        || is_terminal(name, &lower)
-        || (!is_browser(name, &lower)
-            && !is_agent_app(name, &lower)
-            && name != "claude"
-            && !is_editor(p, name, &lower, pid)
-            && runs_a_shell(p, pid))
+/// Asked before the tree is cut down to the window's sessions: a tmux pane doesn't show the client the keys go through.
+pub fn terminal_window<P: Procs>(p: &P, pid: u32, wclass: &str) -> Terminal {
+    let (name, lower) = (p.name(pid), wclass.to_lowercase());
+    if wclass == CONSOLE_WINDOW || is_terminal(&name, &lower) {
+        Terminal::Yes
+    } else if is_browser(&name, &lower) || is_agent_app(&name, &lower) || name == "claude" || is_editor(p, &name, &lower, pid) {
+        Terminal::Never
+    } else {
+        runs_a_shell(p, pid)
+    }
 }
 
 /// Terminals and editors are classed by the processes they run, which can change while the window stays in front.
@@ -753,16 +788,14 @@ pub struct Classified {
     pub project: Option<Project>,
     pub app: String,
     pub testing: Option<Testing>,
-    /// A terminal's window, listed or not: frames never takes a picture of one.
-    pub terminal: bool,
+    pub terminal: Terminal,
     pub godot_project: Option<PathBuf>,
 }
 
-pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &Exclusions) -> Classified {
+pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, terminal: Terminal, ex: &Exclusions) -> Classified {
     let app = p.name(pid);
     let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None) };
-    let terminal = is_terminal_window(p, pid, &app, wclass);
-    let (class, project) = classify_parts(p, pid, &app, wclass, title, terminal, &g);
+    let (class, project) = classify_parts(p, pid, &app, wclass, title, terminal == Terminal::Yes, &g);
     if g.hit.get() {
         return Classified { class: Class::Other, project: None, app, testing: None, terminal, godot_project: None };
     }
@@ -892,8 +925,12 @@ mod tests {
         }
     }
 
+    fn classify_ex<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &Exclusions) -> Classified {
+        super::classify_with(p, pid, wclass, title, terminal_window(p, pid, wclass), ex)
+    }
+
     fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str) -> Classified {
-        super::classify_with(p, pid, wclass, title, &Exclusions::default())
+        classify_ex(p, pid, wclass, title, &Exclusions::default())
     }
 
     fn class_of(f: &Fake, pid: u32, title: &str) -> Class {
@@ -1357,26 +1394,34 @@ mod tests {
             let c = classify_with(&f, pid, wclass, "");
             (c.class, c.terminal)
         };
-        assert_eq!(got(10, "com.vorssaint.utils.dev"), (Class::AgentTerminal, true));
-        assert_eq!(got(40, "com.apple.Notes"), (Class::Terminal, true));
-        assert_eq!(got(20, ""), (Class::Other, false), "started from a terminal, its shell is on the same device");
-        assert_eq!(got(30, "com.microsoft.VSCode"), (Class::Editor, false), "an editor's own terminal");
-        assert_eq!(got(50, "com.apple.Notes"), (Class::Other, false), "a shell under a helper is the helper's");
+        assert_eq!(got(10, "com.vorssaint.utils.dev"), (Class::AgentTerminal, Terminal::Yes));
+        assert_eq!(got(40, "com.apple.Notes"), (Class::Terminal, Terminal::Yes));
+        assert_eq!(got(20, ""), (Class::Other, Terminal::No), "started from a terminal, its shell is on the same device");
+        assert_eq!(got(30, "com.microsoft.VSCode"), (Class::Editor, Terminal::Never), "an editor's own terminal");
+        assert_eq!(got(50, "com.apple.Notes"), (Class::Other, Terminal::No), "a shell under a helper is the helper's");
         let f = Fake { untyped: vec![1], ..f };
         let c = classify_with(&f, 10, "com.vorssaint.utils.dev", "");
-        assert_eq!((c.class, c.terminal), (Class::Other, false), "its shell didn't take the last keystroke");
+        assert_eq!((c.class, c.terminal), (Class::Other, Terminal::Untyped), "its shell didn't take the last keystroke");
     }
 
     #[test]
     fn a_panel_is_in_front_only_while_its_app_has_the_keys_and_not_its_own_normal_window() {
         let (chrome, iterm, notch) = ((1, 10), (2, 20), (3, 30));
         let typed_in = |app: u32| move |pid: u32| pid == app;
-        assert_eq!(panel_in_front(Some(chrome), &[notch], typed_in(3)), Some(notch));
-        assert_eq!(panel_in_front(Some(chrome), &[notch], typed_in(1)), Some(chrome), "typing went to the browser");
-        assert_eq!(panel_in_front(None, &[notch], typed_in(3)), Some(notch));
+        let now = |normal, panels: &[(u32, u64)], app| PanelFocus::default().front(normal, panels, 0.0, Some(1.0), typed_in(app));
+        assert_eq!(now(Some(chrome), &[notch], 3), Some(notch));
+        assert_eq!(now(Some(chrome), &[notch], 1), Some(chrome), "typing went to the browser");
+        assert_eq!(now(None, &[notch], 3), Some(notch));
         let pinned = (2, 21);
-        assert_eq!(panel_in_front(Some(iterm), &[pinned], typed_in(2)), Some(iterm), "its own window may have the keys");
-        assert_eq!(panel_in_front(Some(chrome), &[pinned, notch], typed_in(3)), Some(notch));
+        assert_eq!(now(Some(iterm), &[pinned], 2), Some(iterm), "its own window may have the keys");
+        assert_eq!(now(Some(chrome), &[pinned, notch], 3), Some(notch));
+
+        let mut f = PanelFocus::default();
+        assert_eq!(f.front(Some(iterm), &[pinned], 10.0, Some(20.0), typed_in(2)), Some(iterm));
+        assert_eq!(f.front(Some(chrome), &[pinned], 21.0, Some(20.0), typed_in(2)), Some(chrome), "typed in its normal window, then the browser");
+        assert_eq!(f.front(Some(chrome), &[pinned], 30.0, Some(29.5), typed_in(2)), Some(pinned), "typed in the panel over the browser");
+        assert_eq!(f.front(Some(chrome), &[pinned], 40.0, Some(29.5), typed_in(2)), Some(pinned), "reading after typing in it");
+        assert_eq!(f.front(Some(notch), &[pinned], 41.0, Some(29.5), typed_in(2)), Some(notch), "another app was brought up");
     }
 
     #[test]
@@ -1474,13 +1519,13 @@ mod tests {
         let ex = excluding(&base, &[hidden.clone()]);
         let app = Fake::new(&[(10, 1, "antigravity-app")]).cwd(10, &hidden);
         for title in ["", "a long conversation about..."] {
-            let c = super::classify_with(&app, 10, "", title, &ex);
+            let c = classify_ex(&app, 10, "", title, &ex);
             assert_eq!((c.class, c.project), (Class::Other, None));
         }
         let app = app.cwd(10, &other);
-        let c = super::classify_with(&app, 10, "", "chat - a - Antigravity", &ex);
+        let c = classify_ex(&app, 10, "", "chat - a - Antigravity", &ex);
         assert_eq!((c.class, c.project), (Class::Other, None));
-        let c = super::classify_with(&app, 10, "", "", &ex);
+        let c = classify_ex(&app, 10, "", "", &ex);
         assert_eq!((c.class, c.project), (Class::AgentApp, None));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1502,7 +1547,7 @@ mod tests {
             .cwd(13, &base.join("twin/web"))
             .cwd(14, &base.join("other/web"));
         let project = |title: &str, ex: &Exclusions| {
-            let c = super::classify_with(&f, 10, "", title, ex);
+            let c = classify_ex(&f, 10, "", title, ex);
             (c.class, c.project.map(|p| p.root))
         };
         let none = Exclusions::default();
@@ -1538,7 +1583,7 @@ mod tests {
         let editor = |dir: &Path| Fake::new(&[(10, 1, "Code.exe")]).args(10, &["Code.exe", dir.to_str().unwrap()]);
         let game = |dir: &Path| Fake::new(&[(10, 1, "game.exe")]).cwd(10, dir);
         let result = |f: &Fake, ex: &Exclusions| {
-            let c = super::classify_with(f, 10, "", "", ex);
+            let c = classify_ex(f, 10, "", "", ex);
             (c.class, c.project.map(|p| p.root))
         };
         let none = Exclusions::default();
@@ -1604,26 +1649,26 @@ mod tests {
 
         let none = Exclusions::default();
         let editor = Fake::new(&[(1, 0, "Godot_v4.5-stable_win64.exe")]).args(1, &["Godot_v4.5-stable_win64.exe", "--path", standalone.to_str().unwrap(), "--editor"]);
-        assert_eq!(super::classify_with(&editor, 1, "", "My Game - Godot Engine", &none).godot_project, Some(standalone.clone()));
+        assert_eq!(classify_ex(&editor, 1, "", "My Game - Godot Engine", &none).godot_project, Some(standalone.clone()));
 
         let nested = Fake::new(&[(1, 0, "godot")]).args(1, &["godot", "--path", sub.to_str().unwrap(), "--editor"]);
-        let c = super::classify_with(&nested, 1, "Godot", "Client - Godot Engine", &none);
+        let c = classify_ex(&nested, 1, "Godot", "Client - Godot Engine", &none);
         assert_eq!(c.godot_project, Some(sub.clone()));
 
         let by_file = Fake::new(&[(1, 0, "godot4")]).args(1, &["godot4", standalone.join("project.godot").to_str().unwrap()]);
-        assert_eq!(super::classify_with(&by_file, 1, "", "", &none).godot_project, Some(standalone.clone()));
+        assert_eq!(classify_ex(&by_file, 1, "", "", &none).godot_project, Some(standalone.clone()));
 
         let by_cwd = Fake::new(&[(1, 0, "godot")]).cwd(1, &standalone).args(1, &["godot", "-e"]);
-        assert_eq!(super::classify_with(&by_cwd, 1, "", "", &none).godot_project, Some(standalone.clone()));
+        assert_eq!(classify_ex(&by_cwd, 1, "", "", &none).godot_project, Some(standalone.clone()));
 
         let manager = Fake::new(&[(1, 0, "godot")]).cwd(1, &standalone).args(1, &["godot", "--project-manager"]);
-        assert_eq!(super::classify_with(&manager, 1, "", "Godot Engine - Project Manager", &none).godot_project, None);
+        assert_eq!(classify_ex(&manager, 1, "", "Godot Engine - Project Manager", &none).godot_project, None);
 
         let running_game = Fake::new(&[(1, 0, "godot")]).args(1, &["godot", "--path", standalone.to_str().unwrap(), "--remote-debug", "tcp://127.0.0.1:6007"]);
-        assert_eq!(super::classify_with(&running_game, 1, "", "My Game (DEBUG)", &none).godot_project, None);
+        assert_eq!(classify_ex(&running_game, 1, "", "My Game (DEBUG)", &none).godot_project, None);
 
         let ex = excluding(&base.join("ex"), &[monorepo.clone()]);
-        assert_eq!(super::classify_with(&nested, 1, "Godot", "", &ex).godot_project, None);
+        assert_eq!(classify_ex(&nested, 1, "Godot", "", &ex).godot_project, None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1658,10 +1703,10 @@ mod tests {
         // Godot has moved into the project, so `--path game` from its folder would read game/game.
         let relative = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "--path", "game", "--editor"]);
         assert!(holds(&relative, &game));
-        assert_eq!(super::classify_with(&relative, 1, "", "", &Exclusions::default()).godot_project, Some(game.clone()));
+        assert_eq!(classify_ex(&relative, 1, "", "", &Exclusions::default()).godot_project, Some(game.clone()));
         // Found by window class only: `godot_holds` couldn't see it close, so it gets no addon.
         let renamed = Fake::new(&[(1, 0, "myeditor")]).args(1, &["myeditor", "--path", g, "--editor"]);
-        assert_eq!(super::classify_with(&renamed, 1, "Godot", "", &Exclusions::default()).godot_project, None);
+        assert_eq!(classify_ex(&renamed, 1, "Godot", "", &Exclusions::default()).godot_project, None);
         let unreadable = Fake::new(&[(1, 0, "godot")]);
         assert!(holds(&unreadable, &game) && holds(&unreadable, &other));
         let no_godot = Fake::new(&[(2, 0, "code")]).args(2, &["code", g]);

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use kairos_core::exclude::Exclusions;
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 
-use crate::classify::{classify_with, Classified};
+use crate::classify::{classify_with, terminal_window, Classified, PanelFocus, Procs, Terminal};
 use crate::diag::diag;
 use crate::platform::{ttys, Backends, Foreground, InputWatch, Sinks};
 use crate::{now, Msg};
@@ -27,10 +27,11 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 
 pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
     let mut snap = procs::LibProc::scan();
+    let terminal = terminal_window(&snap, fg.pid, &fg.wclass);
     if !fg.sessions.is_empty() {
         snap.show(fg.pid, &fg.sessions);
     }
-    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, terminal, ex)
 }
 
 pub fn godot_holds(dir: &Path) -> bool {
@@ -53,23 +54,25 @@ fn foreground((pid, window): (u32, u64)) -> Foreground {
 fn focus(out: Sender<Option<Foreground>>) {
     let mut seen = None;
     let mut panel_procs: Option<(Vec<u32>, Instant, procs::LibProc)> = None;
+    let mut keyboard = PanelFocus::default();
     loop {
         let (normal, panels) = front::front_windows();
+        let at = now();
+        let key_at = since_key().map(|s| at - s);
         let front = if panels.is_empty() {
             panel_procs = None;
-            normal
+            keyboard.front(normal, &[], at, key_at, |_| false)
         } else {
-            use crate::classify::Procs;
             // One scan for the panels on screen, taken again when they change or it's old enough to miss a new shell.
             let pids: Vec<u32> = panels.iter().map(|&(pid, _)| pid).collect();
             if panel_procs.as_ref().is_some_and(|(p, at, _)| *p != pids || at.elapsed() >= PANEL_RESCAN) {
                 panel_procs = None;
             }
             let (_, _, snap) = panel_procs.get_or_insert_with(|| (pids, Instant::now(), procs::LibProc::scan()));
-            crate::classify::panel_in_front(normal, &panels, |pid| {
+            keyboard.front(normal, &panels, at, key_at, |pid| {
                 let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
                 // Only while it takes the keys: a panel left open isn't what's being used once typing goes elsewhere.
-                crate::classify::is_terminal_window(snap, pid, &snap.name(pid), &wclass)
+                terminal_window(snap, pid, &wclass) == Terminal::Yes
                     && snap.tree().descendants(pid).into_iter().any(|(c, _)| snap.tty(c).is_some_and(|t| snap.typed_into(t)))
             })
         };
@@ -200,8 +203,6 @@ mod tests {
 
     #[test]
     fn reads_own_process() {
-        use crate::classify::Procs;
-
         let pid = std::process::id();
         let snap = procs::LibProc::scan();
         assert_eq!(snap.tree().parent(pid), Some(std::os::unix::process::parent_id()));

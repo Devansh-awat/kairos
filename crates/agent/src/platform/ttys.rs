@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::classify::{is_one_of, is_terminal_window, Procs};
+use crate::classify::{is_one_of, terminal_window, Procs, Terminal};
 use crate::now;
 use crate::platform::Foreground;
 
@@ -18,6 +18,8 @@ const POLL: Duration = Duration::from_secs(1);
 // The processes are looked at again this often (polls), the devices' times every poll.
 const RESCAN: u32 = 5;
 const IDLE: Duration = Duration::from_secs(3600);
+// An app off the list becomes a terminal when it starts a shell.
+const NO_SHELL_YET: Duration = Duration::from_secs(15);
 // Reads right after a window comes to the front can be the terminal telling the programs in both windows about the
 // switch.
 const SETTLE: f64 = 2.0;
@@ -155,17 +157,27 @@ pub fn spawn<P: Procs + 'static>(out: Sender<Option<Foreground>>, hooks: Hooks<P
     tx
 }
 
+struct Look<P> {
+    procs: P,
+    terminal: Terminal,
+    sessions: Vec<(u64, Vec<u32>)>,
+    away: bool,
+}
+
 fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foreground>>, hooks: &Hooks<P>) {
     let mut learner = Learner::default();
     let mut current: Option<Foreground> = None;
     let mut sent: Option<Foreground> = None;
-    // Whether the app in front is a terminal, and its sessions when it is.
-    let mut seen: Option<(bool, Vec<(u64, Vec<u32>)>, bool)> = None;
+    let mut seen: Option<Look<P>> = None;
     let mut polls = 0;
     let mut last = now();
     loop {
-        let terminal = seen.as_ref().is_some_and(|(t, ..)| *t);
-        match rx.recv_timeout(if terminal { POLL } else { IDLE }) {
+        let wait = match seen.as_ref().map(|l| l.terminal) {
+            Some(Terminal::Yes | Terminal::Untyped) => POLL,
+            Some(Terminal::No) => NO_SHELL_YET,
+            Some(Terminal::Never) | None => IDLE,
+        };
+        match rx.recv_timeout(wait) {
             Ok(fg) => {
                 current = fg;
                 while let Ok(newer) = rx.try_recv() {
@@ -179,19 +191,22 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
         }
         let fg = current.clone().map(|fg| {
             polls += 1;
-            if seen.is_none() || polls % RESCAN == 0 {
-                let scanning = std::time::Instant::now();
-                let p = (hooks.scan)();
-                let terminal = is_terminal_window(&p, fg.pid, &p.name(fg.pid), &fg.wclass);
-                seen = Some(if terminal {
-                    let (sessions, away) = sessions(&p, fg.pid);
-                    (true, sessions, away)
-                } else {
-                    (false, Vec::new(), false)
-                });
-                crate::slow::note("proc_scan", "terminal", scanning);
+            let old = seen.take().filter(|l| l.terminal != Terminal::No && polls % RESCAN != 0);
+            let look = match old {
+                Some(l) if l.terminal != Terminal::Untyped => l,
+                old => {
+                    let scanning = std::time::Instant::now();
+                    let procs = old.map_or_else(hooks.scan, |l| l.procs);
+                    let terminal = terminal_window(&procs, fg.pid, &fg.wclass);
+                    let (sessions, away) = if terminal == Terminal::Yes { sessions(&procs, fg.pid) } else { (Vec::new(), false) };
+                    crate::slow::note("proc_scan", "terminal", scanning);
+                    Look { procs, terminal, sessions, away }
+                }
+            };
+            let Look { terminal, sessions, away, .. } = &*seen.insert(look);
+            if *terminal != Terminal::Yes {
+                return fg;
             }
-            let Some((true, sessions, away)) = &seen else { return fg };
             let ttys: Vec<(u64, &[u32], Option<f64>)> =
                 sessions.iter().map(|(t, tops)| (*t, tops.as_slice(), (hooks.atime)(*t))).collect();
             let at = now();
@@ -394,6 +409,52 @@ mod tests {
         tx.send(Some(fg)).unwrap();
         let first = reports.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(first.sessions, vec![51]);
+    }
+
+    // Keys went to the shell on T1.
+    static TYPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    // An app nobody listed, running a shell with a tmux client in it.
+    struct Unlisted(Fake);
+
+    impl Procs for Unlisted {
+        const TITLE_HINTS: bool = false;
+        fn tree(&self) -> &Tree {
+            self.0.tree()
+        }
+        fn name(&self, pid: u32) -> String {
+            match pid {
+                OWNER => "someterm".into(),
+                20 => "zsh".into(),
+                _ => self.0.name(pid),
+            }
+        }
+        fn exe(&self, _pid: u32) -> Option<PathBuf> {
+            None
+        }
+        fn cwd(&self, _pid: u32) -> Option<PathBuf> {
+            None
+        }
+        fn cmdline(&self, _pid: u32) -> Vec<String> {
+            Vec::new()
+        }
+        fn tty(&self, pid: u32) -> Option<u64> {
+            self.0.tty(pid)
+        }
+        fn typed_into(&self, _tty: u64) -> bool {
+            TYPED.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn an_unlisted_terminal_shows_its_pane_once_someone_types_in_it() {
+        let (out, reports) = channel();
+        let tx = spawn(out, Hooks { scan: || Unlisted(one_tmux_pane()), atime: |_| None, typed: |_| false });
+        let fg = Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: W1 };
+        tx.send(Some(fg.clone())).unwrap();
+        assert_eq!(reports.recv_timeout(Duration::from_secs(5)).unwrap(), Some(fg), "the last key went to another app");
+        TYPED.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reports.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().sessions, vec![51]);
     }
 
     // The top processes of the sessions on T1 and T2.

@@ -181,7 +181,7 @@ pub struct Target {
     pub class: Class,
     pub project: Option<String>,
     pub testing: Option<Testing>,
-    /// A terminal's window, listed or not (see `Classified::terminal`).
+    /// A terminal's window, or one of an app that runs a shell and may show it.
     pub terminal: bool,
     /// When the window came to front.
     pub since: f64,

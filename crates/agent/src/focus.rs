@@ -9,6 +9,7 @@ use crate::browser::BrowserState;
 use crate::classify::{agent_app, runs_children};
 use crate::exclusions::Excluded;
 use crate::frames::{self, Place, Target};
+use crate::godot;
 use crate::platform::{self, Foreground};
 use crate::watch::Watch;
 use crate::{now, Msg};
@@ -18,11 +19,11 @@ const RECHECK: Duration = Duration::from_secs(15);
 // and a desktop agent can switch projects in the same window.
 const RECHECK_HOST: Duration = Duration::from_secs(3);
 
-pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>) {
-    thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded));
+pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>, godot: godot::Handle) {
+    thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded, godot));
 }
 
-fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded) {
+fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded, godot: godot::Handle) {
     let mut current: Option<Foreground> = None;
     let mut last: Option<(Class, Option<String>, Option<App>, Option<Testing>)> = None;
     let mut recheck = RECHECK;
@@ -54,6 +55,9 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                         Place::Project(p) => (c.class, c.project) = (Class::Making, Some(p)),
                         Place::Unknown => c.class = Class::Making,
                     }
+                }
+                if let Some(dir) = &c.godot_project {
+                    godot.saw(dir.clone());
                 }
                 if let Some(p) = &c.project {
                     frames::note_root(&p.root, &p.id);

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, OsString};
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
@@ -412,6 +412,12 @@ pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
         snap.tree.show(fg.pid, &shown);
     }
     classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+}
+
+pub fn godot_holds(dir: &Path) -> bool {
+    let mut snap = Snapshot::default();
+    snap.refresh();
+    crate::classify::godot_holds(&snap, dir)
 }
 
 pub fn spawn(sinks: Sinks) -> Backends {

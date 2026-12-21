@@ -2,7 +2,7 @@
 mod front;
 mod procs;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
@@ -30,6 +30,10 @@ pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
         snap.show(fg.pid, &fg.sessions);
     }
     classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+}
+
+pub fn godot_holds(dir: &Path) -> bool {
+    crate::classify::godot_holds(&procs::LibProc::scan(), dir)
 }
 
 pub fn spawn(sinks: Sinks) -> Backends {

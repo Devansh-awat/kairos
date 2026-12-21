@@ -248,13 +248,22 @@ fn is_editor<P: Procs>(p: &P, name: &str, wclass: &str, pid: u32) -> bool {
 
 /// An app off the list is a terminal when it runs a shell on a terminal device that isn't its own (one it was started
 /// from): a terminal nobody listed, or one built into another app. Terminal's `login` sits between it and its shell.
+/// The shell must have taken the last keystroke, or an app with a shell tucked away would count while its other windows
+/// are used.
+#[cfg(unix)]
 fn runs_a_shell<P: Procs>(p: &P, pid: u32) -> bool {
     let own = p.tty(pid);
     p.tree().descendants(pid).into_iter().take_while(|&(_, d)| d <= 2).any(|(c, d)| {
         let shell = is_one_of(SHELLS, &p.name(c)) || is_one_of(SHELLS, &p.comm(c));
         let placed = d == 1 || p.tree().parent(c).is_some_and(|up| p.name(up) == "login");
-        shell && placed && p.tty(c).is_some_and(|t| Some(t) != own)
+        shell && placed && p.tty(c).is_some_and(|t| Some(t) != own && p.typed_into(t))
     })
+}
+
+/// Windows doesn't report terminal devices: only listed terminals and console windows count there.
+#[cfg(windows)]
+fn runs_a_shell<P: Procs>(_p: &P, _pid: u32) -> bool {
+    false
 }
 
 /// Whether the window is a terminal's: a console window, a listed terminal, or another app that runs a shell. Browsers,
@@ -353,6 +362,11 @@ pub trait Procs {
     /// What the remote session `link` shows, asking its machine.
     fn remote(&self, _link: &str) -> Option<crate::remote::Shown> {
         None
+    }
+    /// Whether the last keystroke went to the terminal device, where the system can tell.
+    #[cfg(unix)]
+    fn typed_into(&self, _tty: u64) -> bool {
+        true
     }
 }
 
@@ -731,11 +745,12 @@ mod tests {
         procs: HashMap<u32, (&'static str, Option<PathBuf>, Vec<String>)>,
         exes: HashMap<u32, PathBuf>,
         ttys: HashMap<u32, u64>,
+        untyped: Vec<u64>,
     }
 
     impl Fake {
         fn new(list: &[(u32, u32, &'static str)]) -> Fake {
-            let mut f = Fake { tree: Tree::default(), procs: HashMap::new(), exes: HashMap::new(), ttys: HashMap::new() };
+            let mut f = Fake { tree: Tree::default(), procs: HashMap::new(), exes: HashMap::new(), ttys: HashMap::new(), untyped: Vec::new() };
             for &(pid, ppid, name) in list {
                 f.tree.insert(pid, ppid);
                 f.procs.insert(pid, (name, None, Vec::new()));
@@ -787,8 +802,14 @@ mod tests {
             self.procs.get(&pid).map(|p| p.2.clone()).unwrap_or_default()
         }
 
+        #[cfg(unix)]
         fn tty(&self, pid: u32) -> Option<u64> {
             self.ttys.get(&pid).copied()
+        }
+
+        #[cfg(unix)]
+        fn typed_into(&self, tty: u64) -> bool {
+            !self.untyped.contains(&tty)
         }
     }
 
@@ -1219,6 +1240,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn an_unlisted_app_running_a_shell_on_its_own_device_is_a_terminal() {
         let dir = repo("unlisted");
         let f = Fake::new(&[
@@ -1255,6 +1277,9 @@ mod tests {
         assert_eq!(got(20, ""), (Class::Other, false), "started from a terminal, its shell is on the same device");
         assert_eq!(got(30, "com.microsoft.VSCode"), (Class::Editor, false), "an editor's own terminal");
         assert_eq!(got(50, "com.apple.Notes"), (Class::Other, false), "a shell under a helper is the helper's");
+        let f = Fake { untyped: vec![1], ..f };
+        let c = classify_with(&f, 10, "com.vorssaint.utils.dev", "");
+        assert_eq!((c.class, c.terminal), (Class::Other, false), "its shell didn't take the last keystroke");
     }
 
     #[test]

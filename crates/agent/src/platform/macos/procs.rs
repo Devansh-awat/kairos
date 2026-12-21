@@ -95,6 +95,12 @@ impl Procs for LibProc {
         let dev = unsafe { info.assume_init() }.e_tdev;
         (dev != 0 && dev != u32::MAX).then_some(u64::from(dev))
     }
+
+    fn typed_into(&self, tty: u64) -> bool {
+        // What's typed is read from the device; what's shown is written to it and leaves the read time alone.
+        let Some(key) = super::since_key() else { return false };
+        tty_atime(tty).is_some_and(|read| read >= crate::now() - key - 1.0)
+    }
 }
 
 /// Bundle executables have spaces (`Google Chrome`, `Microsoft Edge`); the name lists use dashes.

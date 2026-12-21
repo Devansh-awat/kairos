@@ -3,6 +3,9 @@
 //! over one shared ssh connection, which programs the session runs: the login's own, or the tmux pane its tmux client
 //! shows. The answer is classed like a local terminal's processes, with folders in the copy of the home kept here (`sync`).
 
+// Remote sessions are unix-only: on Windows nothing calls in here.
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;

@@ -246,7 +246,9 @@ fn list(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, u6
         if meta.is_dir() {
             list(root, &path, out);
         } else if let (Ok(rel), true) = (path.strip_prefix(root), e.file_name() != ".kairos-copied") {
-            out.push((rel.to_string_lossy().into_owned(), meta.len()));
+            // The server's paths: `/` between parts, whatever this machine uses.
+            let rel: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
+            out.push((rel.join("/"), meta.len()));
         }
     }
 }

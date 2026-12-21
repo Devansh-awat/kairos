@@ -1,6 +1,9 @@
 //! `kairos ssh` and `kairos mosh`: a session on a machine in remotes.json, named by a link both machines can see
 //! (kairos_core::remote).
 
+// Remote sessions are unix-only: on Windows nothing calls in here.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+
 use anyhow::{bail, Result};
 use kairos_core::remote::{new_link, LINK};
 

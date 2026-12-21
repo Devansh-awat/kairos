@@ -354,6 +354,7 @@ fn sync(r: &Remote) -> bool {
     let stamp = r.mount.join(".kairos-copied");
     let since = std::fs::metadata(&stamp).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now());
     let since = since.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    prune(&r.mount, &r.mount);
     let mut have = Vec::new();
     list(&r.mount, &r.mount, &mut have);
     // In the script itself: some shells read stdin ahead, so nothing may follow the script there.
@@ -375,14 +376,65 @@ fn sync(r: &Remote) -> bool {
 const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_EVERY: Duration = Duration::from_secs(3);
 
-/// Every file under `dir`, as its path from `root` and its size.
+// A log the copy hasn't written for this long is emptied, and no longer listed once that too is this old: the machine
+// lists only logs written in the last two days, and one written again comes whole and is read on from where it was.
+const KEEP: Duration = Duration::from_secs(3 * 86400);
+
+fn is_config(path: &std::path::Path) -> bool {
+    path.ends_with(".git/config")
+}
+
+fn older_than_keep(t: std::io::Result<std::time::SystemTime>) -> bool {
+    t.is_ok_and(|t| t.elapsed().is_ok_and(|e| e > KEEP))
+}
+
+/// Puts a log the copy hasn't written for `KEEP` in place of one of its size with nothing in it, which takes no room on
+/// most disks: the log readers keep their place in it, so it isn't read again.
+fn prune(root: &std::path::Path, dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let (path, Ok(meta)) = (e.path(), e.metadata()) else { continue };
+        if meta.is_dir() {
+            prune(root, &path);
+        } else if e.file_name() != ".kairos-copied" && !is_config(&path) && !emptied(&meta) && older_than_keep(meta.modified()) {
+            let _ = put(&path, |f| f.set_len(meta.len()), true);
+        }
+    }
+}
+
+fn emptied(meta: &std::fs::Metadata) -> bool {
+    meta.modified().is_ok_and(|t| t < std::time::UNIX_EPOCH + Duration::from_secs(10))
+}
+
+/// Writes `path` whole through a file beside it, so a reader never sees it shorter than it was. `old` marks it as
+/// written long ago, which the log readers take as read to its end.
+fn put(path: &std::path::Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>, old: bool) -> std::io::Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let mut file = std::fs::File::create(&part)?;
+    fill(&mut file)?;
+    if old {
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))?;
+    }
+    drop(file);
+    std::fs::rename(&part, path)
+}
+
+/// Every file under `dir` the machine may still have news of, as its path from `root` and its size.
 fn list(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, u64)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let (path, Ok(meta)) = (e.path(), e.metadata()) else { continue };
         if meta.is_dir() {
             list(root, &path, out);
-        } else if let (Ok(rel), true) = (path.strip_prefix(root), e.file_name() != ".kairos-copied") {
+            continue;
+        }
+        // A file's creation time is when it was emptied or first copied; with no creation time it stays listed.
+        let quiet = older_than_keep(meta.modified()) && older_than_keep(meta.created());
+        if quiet && !is_config(&path) {
+            continue;
+        }
+        if let (Ok(rel), true) = (path.strip_prefix(root), e.file_name() != ".kairos-copied") {
             // The server's paths: `/` between parts, whatever this machine uses.
             let rel: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
             out.push((rel.join("/"), meta.len()));
@@ -409,15 +461,17 @@ fn apply(root: &std::path::Path, mut out: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().ok_or_else(bad)?)?;
         match f[..] {
             ["P", size, _, _] => {
-                let file = std::fs::File::create(&path)?;
-                file.set_len(size.parse().map_err(|_| bad())?)?;
-                // Old, so the log readers take it as read up to its end.
-                file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))?;
+                let size = size.parse().map_err(|_| bad())?;
+                put(&path, |f| f.set_len(size), true)?;
             }
             ["D", from, count, _] => {
                 let (from, count): (u64, usize) = (from.parse().map_err(|_| bad())?, count.parse().map_err(|_| bad())?);
                 let bytes = out.get(..count).ok_or_else(bad)?;
                 out = &out[count..];
+                if from == 0 && path.exists() {
+                    put(&path, |f| f.write_all(bytes), false)?;
+                    continue;
+                }
                 let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path)?;
                 file.set_len(from)?;
                 file.seek(SeekFrom::Start(from))?;
@@ -472,6 +526,14 @@ mod tests {
         assert!(apply(&root, b"D\t0\t1\t/x\nz").is_err());
         assert!(apply(&root, b"D\t0\t1\ta/./../../x\nz").is_err());
         assert!(apply(&root, b"D\t0\t9\ta\nshort").is_err(), "a cut-off answer isn't taken");
+
+        let stale = std::time::SystemTime::now() - KEEP - Duration::from_secs(60);
+        std::fs::File::options().write(true).open(root.join(log)).unwrap().set_modified(stale).unwrap();
+        prune(&root, &root);
+        assert_eq!(std::fs::read(root.join(log)).unwrap(), [0; 6], "emptied, its size kept");
+        assert!(emptied(&std::fs::metadata(root.join(log)).unwrap()));
+        apply(&root, format!("D\t0\t7\t{log}\nab\nxy\nz").as_bytes()).unwrap();
+        assert_eq!(std::fs::read(root.join(log)).unwrap(), b"ab\nxy\nz", "written again, it comes whole");
         let _ = std::fs::remove_dir_all(&root);
     }
     // The script needs GNU find, as on the Linux machines it runs on.

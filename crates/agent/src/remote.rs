@@ -488,6 +488,20 @@ fn prune(root: &std::path::Path, dir: &std::path::Path) {
     }
 }
 
+/// When the copy last wrote the file or set its time, which an emptied file's own time doesn't say: the inode's change
+/// time (setting the time moves macOS's creation time back too), or on Windows its creation, as it's always written whole
+/// there.
+fn last_touched(meta: &std::fs::Metadata) -> std::io::Result<std::time::SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u64::try_from(meta.ctime()).map_err(|_| std::io::Error::other("ctime before 1970"))?;
+        Ok(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+    #[cfg(windows)]
+    meta.created()
+}
+
 fn emptied(meta: &std::fs::Metadata) -> bool {
     meta.modified().is_ok_and(|t| t < std::time::UNIX_EPOCH + Duration::from_secs(10))
 }
@@ -515,8 +529,7 @@ fn list(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, u6
             list(root, &path, out);
             continue;
         }
-        // A file's creation time is when it was emptied or first copied; with no creation time it stays listed.
-        let quiet = older_than_keep(meta.modified()) && older_than_keep(meta.created());
+        let quiet = older_than_keep(meta.modified()) && older_than_keep(last_touched(&meta));
         if quiet && !is_config(&path) {
             continue;
         }

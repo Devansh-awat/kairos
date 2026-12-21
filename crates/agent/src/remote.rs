@@ -263,8 +263,9 @@ fn apply(root: &std::path::Path, mut out: &[u8]) -> std::io::Result<()> {
         out = &out[end + 1..];
         let f: Vec<&str> = line.splitn(4, '\t').collect();
         let rel = f.last().copied().unwrap_or_default();
-        // Paths come from find in the home; nothing may lead out of the copy.
-        if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|c| c == "..") {
+        // Paths come from find in the home; nothing may lead out of the copy, read the way this machine reads paths
+        // (`..\` and drive letters on Windows too).
+        if rel.is_empty() || !std::path::Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return Err(bad());
         }
         let path = root.join(rel);
@@ -339,6 +340,8 @@ mod tests {
         have.sort();
         assert_eq!(have, [(log.to_string(), 6), ("old.jsonl".to_string(), 100)]);
         assert!(apply(&root, b"D\t0\t1\t../x\nz").is_err());
+        assert!(apply(&root, b"D\t0\t1\t/x\nz").is_err());
+        assert!(apply(&root, b"D\t0\t1\ta/./../../x\nz").is_err());
         assert!(apply(&root, b"D\t0\t9\ta\nshort").is_err(), "a cut-off answer isn't taken");
         let _ = std::fs::remove_dir_all(&root);
     }

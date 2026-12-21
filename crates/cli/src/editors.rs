@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +22,10 @@ const JETBRAINS_WAIT: Duration = Duration::from_secs(30);
 /// An editor's command line prints its extensions in a second or two.
 const LIST_WAIT: Duration = Duration::from_secs(20);
 const CHANGE_WAIT: Duration = Duration::from_secs(120);
+/// A JetBrains launcher starts the whole IDE without a window to download the plugin, slow on an old laptop.
+const INSTALL_PLUGINS_WAIT: Duration = Duration::from_secs(300);
+const BACKFILL: &str = "editor-plugins-backfill.json";
+const BACKFILL_TRIES: u32 = 3;
 
 struct Code {
     name: &'static str,
@@ -46,19 +51,39 @@ struct JetBrains {
     /// The start of the IDE's config folder names, `IntelliJIdea2025.1` and the like.
     codes: &'static [&'static str],
     cli: &'static str,
+    /// The folder its config folders are in (`%APPDATA%\JetBrains`), and the one in Program Files its installer uses.
+    vendor: &'static str,
+    program_files: &'static str,
+    /// The folder its Linux download unpacks to, which people put in home or /usr/local.
+    unpacks_to: Option<&'static str>,
+    snaps: &'static [&'static str],
 }
 
-const JETBRAINS: [JetBrains; 10] = [
-    JetBrains { name: "IntelliJ IDEA", codes: &["IntelliJIdea", "IdeaIC"], cli: "idea" },
-    JetBrains { name: "PyCharm", codes: &["PyCharm", "PyCharmCE"], cli: "pycharm" },
-    JetBrains { name: "WebStorm", codes: &["WebStorm"], cli: "webstorm" },
-    JetBrains { name: "GoLand", codes: &["GoLand"], cli: "goland" },
-    JetBrains { name: "RustRover", codes: &["RustRover"], cli: "rustrover" },
-    JetBrains { name: "RubyMine", codes: &["RubyMine"], cli: "rubymine" },
-    JetBrains { name: "PhpStorm", codes: &["PhpStorm"], cli: "phpstorm" },
-    JetBrains { name: "CLion", codes: &["CLion"], cli: "clion" },
-    JetBrains { name: "DataGrip", codes: &["DataGrip"], cli: "datagrip" },
-    JetBrains { name: "Rider", codes: &["Rider"], cli: "rider" },
+const fn jb(name: &'static str, codes: &'static [&'static str], cli: &'static str, snaps: &'static [&'static str]) -> JetBrains {
+    JetBrains { name, codes, cli, vendor: "JetBrains", program_files: "JetBrains", unpacks_to: None, snaps }
+}
+
+const JETBRAINS: [JetBrains; 11] = [
+    jb("IntelliJ IDEA", &["IntelliJIdea", "IdeaIC"], "idea", &["intellij-idea", "intellij-idea-ultimate", "intellij-idea-community"]),
+    jb("PyCharm", &["PyCharm", "PyCharmCE"], "pycharm", &["pycharm", "pycharm-professional", "pycharm-community"]),
+    jb("WebStorm", &["WebStorm"], "webstorm", &["webstorm"]),
+    jb("GoLand", &["GoLand"], "goland", &["goland"]),
+    jb("RustRover", &["RustRover"], "rustrover", &["rustrover"]),
+    jb("RubyMine", &["RubyMine"], "rubymine", &["rubymine"]),
+    jb("PhpStorm", &["PhpStorm"], "phpstorm", &["phpstorm"]),
+    jb("CLion", &["CLion"], "clion", &["clion"]),
+    jb("DataGrip", &["DataGrip"], "datagrip", &["datagrip"]),
+    jb("Rider", &["Rider"], "rider", &["rider"]),
+    // Google's build of IntelliJ, laid out like JetBrains' own (developer.android.com/studio/troubleshoot).
+    JetBrains {
+        name: "Android Studio",
+        codes: &["AndroidStudio", "AndroidStudioPreview"],
+        cli: "studio",
+        vendor: "Google",
+        program_files: "Android",
+        unpacks_to: Some("android-studio"),
+        snaps: &["android-studio"],
+    },
 ];
 
 /// A plugin Kairos added, so uninstall can take out exactly that.
@@ -74,39 +99,150 @@ struct Missing {
     name: &'static str,
     cli: PathBuf,
     jetbrains: Option<&'static JetBrains>,
+    /// Where this copy of a JetBrains IDE keeps its plugins, when its launcher says so.
+    plugins: Option<PathBuf>,
+    /// The plugins folder that was looked in, also for Toolbox's script.
+    folder: Option<PathBuf>,
+    /// This copy's settings folder, when its launcher says which.
+    config: Option<PathBuf>,
+}
+
+impl Missing {
+    fn key(&self) -> String {
+        self.folder.as_ref().map_or_else(|| self.name.to_string(), |f| f.display().to_string())
+    }
+}
+
+/// How far `kairos add-plugins` got.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Backfill {
+    done: bool,
+    /// Failed runs per editor (its plugins folder, or its name). An open IDE uses none.
+    tries: BTreeMap<String, u32>,
+}
+
+#[derive(Debug)]
+enum Went {
+    Added,
+    Open,
+    Failed,
 }
 
 /// Adds Hackatime's plugin to the editors that have no WakaTime or Hackatime plugin yet. Hack Club's hours come from
 /// Hackatime, so this isn't a question, and each one is said and recorded so uninstall takes out exactly these.
 pub fn add_missing() {
     let Some(home) = dirs::home_dir() else { return };
-    let missing = missing(&home);
-    if missing.is_empty() {
-        return;
+    add(missing(&home), &home, &|name, res| match res {
+        Ok(()) => println!("Added Hackatime's plugin to {name}. It starts the next time you open it."),
+        Err(e) => println!("Could not add Hackatime's plugin to {name}: {e:#}"),
+    });
+}
+
+/// `kairos add-plugins`, which kairosd runs after it starts until it's done once: editors a Kairos before 0.1.58 didn't
+/// know (Android Studio) get Hackatime's plugin without running install again. Never one Kairos added before, so taking
+/// it out sticks. Each editor that fails gets three tries, and an IDE that's open is waited for. False when it should run
+/// again later.
+pub fn backfill() -> bool {
+    let data = paths::data_dir();
+    let file = data.join(BACKFILL);
+    let mut state: Backfill = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(home) = dirs::home_dir().filter(|_| !state.done) else { return true };
+    // `kairos wakatime off`: no plugins wanted.
+    if kairos_core::wakatime::state(&data).is_none() {
+        return true;
     }
+    let before = load(&data);
+    let missing: Vec<Missing> = missing(&home)
+        .into_iter()
+        .filter(|m| !added_before(m, &before) && state.tries.get(&m.key()).is_none_or(|&n| n < BACKFILL_TRIES))
+        .collect();
+    let keys: Vec<String> = missing.iter().map(Missing::key).collect();
+    // This goes to kairosd.log, where `kairos doctor` looks for warnings, so an open IDE, tried every hour, says nothing.
+    let results = add(missing, &home, &|name, res| {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        match res {
+            Ok(()) => println!("{now} kairos add-plugins: added Hackatime's plugin to {name}"),
+            Err(e) if e.is::<Open>() => {}
+            Err(e) => println!("{now} kairos add-plugins: could not add Hackatime's plugin to {name}: {e:#}"),
+        }
+    });
+    let went = results.iter().map(|r| match r {
+        Ok(()) => Went::Added,
+        Err(e) if e.is::<Open>() => Went::Open,
+        Err(_) => Went::Failed,
+    });
+    state.done = settle(&mut state.tries, keys.into_iter().zip(went));
+    if let Ok(json) = serde_json::to_string(&state) {
+        let _ = fs::write(&file, json);
+    }
+    state.done
+}
+
+/// A JetBrains IDE that's open turns its launcher away. It takes the plugin once it's closed.
+#[derive(Debug)]
+struct Open {
+    cli: PathBuf,
+    ide: &'static str,
+}
+
+impl std::fmt::Display for Open {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} installPlugins {JETBRAINS_PLUGIN} did not finish (close {} first)", self.cli.display(), self.ide)
+    }
+}
+
+impl std::error::Error for Open {}
+
+/// Counts each failure against its editor. Done once no IDE was open and every editor that failed is out of tries.
+fn settle(tries: &mut BTreeMap<String, u32>, went: impl Iterator<Item = (String, Went)>) -> bool {
+    let mut done = true;
+    for (key, w) in went {
+        match w {
+            Went::Added => {}
+            Went::Open => done = false,
+            Went::Failed => {
+                let n = tries.entry(key).or_default();
+                *n += 1;
+                done &= *n >= BACKFILL_TRIES;
+            }
+        }
+    }
+    done
+}
+
+fn added_before(m: &Missing, added: &[Added]) -> bool {
+    added.iter().any(|a| match a {
+        Added::Extension { editor, .. } => m.jetbrains.is_none() && editor == m.name,
+        Added::Folder { editor, path } => editor == m.name && path.parent().is_some_and(|p| m.folder.as_deref() == Some(p)),
+    })
+}
+
+/// How it went for each one, said as each finishes.
+fn add(missing: Vec<Missing>, home: &Path, say: &(dyn Fn(&str, &Result<()>) + Sync)) -> Vec<Result<()>> {
     let data = paths::data_dir();
     let rec_lock = std::sync::Mutex::new(());
     thread::scope(|s| {
-        for m in missing {
-            let home = &home;
-            let data = &data;
-            let rec_lock = &rec_lock;
-            s.spawn(move || {
-                let added = match m.jetbrains {
-                    None => add_extension(m.name, &m.cli),
-                    Some(ide) => add_jetbrains(ide, &m.cli, home),
-                };
-                let res = added.and_then(|a| {
-                    let _g = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    record(data, a)
-                });
-                match res {
-                    Ok(()) => println!("Added Hackatime's plugin to {}. It starts the next time you open it.", m.name),
-                    Err(e) => println!("Could not add Hackatime's plugin to {}: {e:#}", m.name),
-                }
-            });
-        }
-    });
+        let handles: Vec<_> = missing
+            .into_iter()
+            .map(|m| {
+                let data = &data;
+                let rec_lock = &rec_lock;
+                s.spawn(move || {
+                    let added = match m.jetbrains {
+                        None => add_extension(m.name, &m.cli),
+                        Some(ide) => add_jetbrains(ide, &m.cli, m.plugins.as_deref(), m.config.as_deref(), home),
+                    };
+                    let res = added.and_then(|a| {
+                        let _g = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        record(data, a)
+                    });
+                    say(m.name, &res);
+                    res
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("adding it stopped")))).collect()
+    })
 }
 
 /// Asks before taking out the plugins Kairos added, and never touches others. Enter (or no terminal) keeps them when the
@@ -213,7 +349,7 @@ fn missing(home: &Path) -> Vec<Missing> {
                         if c.ext_dir.is_some_and(|d| ext_json_has_heartbeats(&home.join(d).join("extensions/extensions.json"))) {
                             return None;
                         }
-                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None })
+                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None, plugins: None, folder: None, config: None })
                     })
                 })
                 .collect();
@@ -222,9 +358,17 @@ fn missing(home: &Path) -> Vec<Missing> {
         out.extend(checked.into_iter().flatten());
     }
     for ide in &JETBRAINS {
-        let Some(cli) = jetbrains_cli(ide, home) else { continue };
-        if jetbrains_dirs(ide, home).last().is_some_and(|newest| wakatime_plugins(newest).is_empty()) {
-            out.push(Missing { name: ide.name, cli, jetbrains: Some(ide) });
+        let (config, plugins) = jetbrains_layout(ide, home);
+        for (cli, dir) in jetbrains_installs(ide, home) {
+            // Only a copy that has been opened has its settings folder.
+            let folder = match &dir {
+                Some(d) => config.join(d).is_dir().then(|| plugins(d)),
+                None => jetbrains_dirs(ide, home).pop(),
+            };
+            if folder.as_ref().is_some_and(|f| wakatime_plugins(f).is_empty()) {
+                let config = dir.as_ref().map(|d| config.join(d));
+                out.push(Missing { name: ide.name, cli, jetbrains: Some(ide), plugins: folder.clone().filter(|_| dir.is_some()), folder, config });
+            }
         }
     }
     out
@@ -238,13 +382,15 @@ fn add_extension(editor: &str, cli: &Path) -> Result<Added> {
     Ok(Added::Extension { editor: editor.into(), cli: cli.into(), id: EXTENSION.into() })
 }
 
-fn add_jetbrains(ide: &JetBrains, cli: &Path, home: &Path) -> Result<Added> {
-    let before: Vec<PathBuf> = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_plugins(d)).collect();
-    let ran = run(cli, &["installPlugins", JETBRAINS_PLUGIN]);
+fn add_jetbrains(ide: &JetBrains, cli: &Path, plugins: Option<&Path>, config: Option<&Path>, home: &Path) -> Result<Added> {
+    let watched = || plugins.map_or_else(|| jetbrains_dirs(ide, home), |p| vec![p.to_path_buf()]);
+    let before: Vec<PathBuf> = watched().iter().flat_map(|d| wakatime_plugins(d)).collect();
+    let ended = run(cli, &["installPlugins", JETBRAINS_PLUGIN], INSTALL_PLUGINS_WAIT);
+    let ran = ended.is_some_and(|s| s.success());
     let deadline = Instant::now() + if ran { JETBRAINS_WAIT } else { Duration::ZERO };
     let mut waiting = false;
     let new = loop {
-        let new = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_plugins(d)).find(|p| !before.contains(p));
+        let new = watched().iter().flat_map(|d| wakatime_plugins(d)).find(|p| !before.contains(p));
         if new.is_some() || Instant::now() >= deadline {
             break new;
         }
@@ -257,6 +403,9 @@ fn add_jetbrains(ide: &JetBrains, cli: &Path, home: &Path) -> Result<Added> {
     match new {
         Some(path) => Ok(Added::Folder { editor: ide.name.into(), path }),
         None if ran => anyhow::bail!("close {} and run kairos install again", ide.name),
+        // A running IDE keeps its process id in `.lock` in its settings folder and hands the launcher's command to itself
+        // (IntelliJ's DirectoryLock). Without one, the launcher itself failed.
+        None if ended.is_some() && config.is_some_and(|c| c.join(".lock").is_file()) => Err(Open { cli: cli.into(), ide: ide.name }.into()),
         None => anyhow::bail!("{} installPlugins {JETBRAINS_PLUGIN} did not finish (close {} first)", cli.display(), ide.name),
     }
 }
@@ -285,14 +434,14 @@ fn code_has_heartbeats(cli: &Path) -> Option<bool> {
 }
 
 /// Where JetBrains IDEs keep each version's settings, and the plugins folder for a version's folder name.
-fn jetbrains_layout(home: &Path) -> (PathBuf, impl Fn(&str) -> PathBuf) {
+fn jetbrains_layout(ide: &JetBrains, home: &Path) -> (PathBuf, impl Fn(&str) -> PathBuf) {
     let (config, plugins) = if cfg!(windows) {
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"));
-        (appdata.join("JetBrains"), None)
+        (appdata.join(ide.vendor), None)
     } else if cfg!(target_os = "macos") {
-        (home.join("Library/Application Support/JetBrains"), None)
+        (home.join("Library/Application Support").join(ide.vendor), None)
     } else {
-        (home.join(".config/JetBrains"), Some(home.join(".local/share/JetBrains")))
+        (home.join(".config").join(ide.vendor), Some(home.join(".local/share").join(ide.vendor)))
     };
     let base = config.clone();
     (config, move |name: &str| match &plugins {
@@ -303,7 +452,7 @@ fn jetbrains_layout(home: &Path) -> (PathBuf, impl Fn(&str) -> PathBuf) {
 
 /// The plugins folder of each installed version of the IDE, oldest first.
 fn jetbrains_dirs(ide: &JetBrains, home: &Path) -> Vec<PathBuf> {
-    let (config, plugins) = jetbrains_layout(home);
+    let (config, plugins) = jetbrains_layout(ide, home);
     let Ok(dir) = fs::read_dir(&config) else { return Vec::new() };
     let mut found: Vec<(String, String)> = dir
         .flatten()
@@ -341,15 +490,48 @@ fn code_fallbacks(c: &Code, home: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// The IDE's own launcher comes before the PATH and Toolbox's scripts, which can hand off to the app and return before
-/// the plugin is in.
-fn jetbrains_cli(ide: &JetBrains, home: &Path) -> Option<PathBuf> {
+/// Each copy of the IDE that can be given the plugin, with the settings folder it uses, so a stable and a preview build
+/// both get it. The IDE's own launchers come first; Toolbox's script, which can hand off to the app and return before the
+/// plugin is in and doesn't say which copy it starts, only when there is none.
+fn jetbrains_installs(ide: &JetBrains, home: &Path) -> Vec<(PathBuf, Option<String>)> {
     let (launchers, scripts) = jetbrains_fallbacks(ide, home);
-    launchers
-        .into_iter()
-        .find(|p| p.is_file())
-        .or_else(|| on_path(ide.cli, std::env::var_os("PATH")?))
-        .or_else(|| scripts.into_iter().find(|p| p.is_file()))
+    let path = std::env::var_os("PATH").and_then(|p| on_path(ide.cli, p));
+    installs_of(ide, launchers.into_iter().chain(path), scripts)
+}
+
+fn installs_of(ide: &JetBrains, launchers: impl IntoIterator<Item = PathBuf>, scripts: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
+    let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for cli in launchers.into_iter().filter(|p| p.is_file()) {
+        let Some(dir) = product_root(&cli).and_then(|r| data_directory(&r)).filter(|d| is_code_of(ide, d)) else { continue };
+        if !out.iter().any(|(_, d)| d.as_deref() == Some(dir.as_str())) {
+            out.push((cli, Some(dir)));
+        }
+    }
+    if out.is_empty() {
+        out.extend(scripts.into_iter().find(|p| p.is_file()).map(|s| (s, None)));
+    }
+    out
+}
+
+/// Where the IDE a launcher starts is installed. A snap's command is a link to snap itself, and the IDE is the snap.
+fn product_root(launcher: &Path) -> Option<PathBuf> {
+    if launcher.parent() == Some(Path::new("/snap/bin")) {
+        return Some(Path::new("/snap").join(launcher.file_name()?).join("current"));
+    }
+    let real = fs::canonicalize(launcher).unwrap_or_else(|_| launcher.to_path_buf());
+    real.parent()?.parent().map(Path::to_path_buf)
+}
+
+/// The settings folder an install uses (`AndroidStudio2026.2`), from the product-info.json every IntelliJ-based IDE has
+/// in its root. Another program with the launcher's name (WordPress's Studio.app, its `studio` command) has none.
+fn data_directory(root: &Path) -> Option<String> {
+    let file = if cfg!(target_os = "macos") { root.join("Resources/product-info.json") } else { root.join("product-info.json") };
+    let info: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    info.get("dataDirectoryName")?.as_str().map(str::to_string)
+}
+
+fn is_code_of(ide: &JetBrains, dir: &str) -> bool {
+    ide.codes.iter().any(|c| dir.strip_prefix(c).is_some_and(|v| v.starts_with(|ch: char| ch.is_ascii_digit())))
 }
 
 /// Launchers inside the folders IDEs are installed in (newest name first), and Toolbox's script.
@@ -357,7 +539,7 @@ fn jetbrains_fallbacks(ide: &JetBrains, home: &Path) -> (Vec<PathBuf>, Vec<PathB
     let (parents, inside, script) = if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local"));
         let mut parents = vec![local.join("Programs")];
-        parents.extend(std::env::var_os("ProgramFiles").map(|d| PathBuf::from(d).join("JetBrains")));
+        parents.extend(std::env::var_os("ProgramFiles").map(|d| PathBuf::from(d).join(ide.program_files)));
         (parents, vec![format!("bin/{}64.exe", ide.cli)], local.join("JetBrains/Toolbox/scripts").join(format!("{}.cmd", ide.cli)))
     } else if cfg!(target_os = "macos") {
         let script = home.join("Library/Application Support/JetBrains/Toolbox/scripts").join(ide.cli);
@@ -369,7 +551,13 @@ fn jetbrains_fallbacks(ide: &JetBrains, home: &Path) -> (Vec<PathBuf>, Vec<PathB
     };
     let mut folders: Vec<PathBuf> = parents.iter().filter_map(|p| fs::read_dir(p).ok()).flatten().flatten().map(|e| e.path()).collect();
     folders.sort_by(|a, b| b.cmp(a));
-    let launchers = folders.iter().flat_map(|f| inside.iter().map(move |i| f.join(i))).collect();
+    if let Some(f) = ide.unpacks_to.filter(|_| cfg!(target_os = "linux")) {
+        folders.extend([home.join(f), Path::new("/usr/local").join(f)]);
+    }
+    let mut launchers: Vec<PathBuf> = folders.iter().flat_map(|f| inside.iter().map(move |i| f.join(i))).collect();
+    if cfg!(target_os = "linux") {
+        launchers.extend(ide.snaps.iter().map(|s| Path::new("/snap/bin").join(s)));
+    }
     (launchers, vec![script])
 }
 
@@ -393,8 +581,29 @@ fn command(cli: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn run(cli: &Path, args: &[&str]) -> bool {
-    command(cli, args).status().is_ok_and(|s| s.success())
+/// How it ended, or None when it couldn't start or was stopped at the end of `wait`.
+fn run(cli: &Path, args: &[&str], wait: Duration) -> Option<ExitStatus> {
+    command(cli, args).spawn().ok().and_then(|mut child| finish(&mut child, wait))
+}
+
+/// How the program ended, or None when it was still going at the end of `wait` and was stopped.
+fn finish(child: &mut Child, wait: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + wait;
+    let mut pause_ms = 10u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(pause_ms));
+                pause_ms = (pause_ms * 2).min(50);
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// What an editor's command line printed, when it ended well within `wait`. A program with an editor's name can be
@@ -409,22 +618,7 @@ fn code(cli: &Path, args: &[&str], wait: Duration) -> Option<String> {
         let _ = out.read_to_end(&mut bytes);
         let _ = tx.send(bytes);
     });
-    let deadline = Instant::now() + wait;
-    let mut pause_ms = 10u64;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(pause_ms));
-                pause_ms = (pause_ms * 2).min(50);
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
+    let status = finish(&mut child, wait)?;
     let bytes = rx.recv_timeout(Duration::from_secs(2)).ok().filter(|_| status.success())?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -530,7 +724,7 @@ mod tests {
         let home = &t.0;
         let idea = &JETBRAINS[0];
         assert!(jetbrains_dirs(idea, home).is_empty());
-        let (config, plugins) = jetbrains_layout(home);
+        let (config, plugins) = jetbrains_layout(idea, home);
         for name in ["IntelliJIdea2023.2", "IdeaIC2024.3", "IntelliJIdeaX", "PyCharm2025.1"] {
             fs::create_dir_all(config.join(name)).unwrap();
         }
@@ -549,6 +743,155 @@ mod tests {
         fs::write(dirs[0].join("WakaTime.jar.bak"), "").unwrap();
         fs::write(dirs[0].join("wakatime.log"), "").unwrap();
         assert_eq!(wakatime_plugins(&dirs[0]), vec![dirs[0].join("WakaTime.jar")]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn android_studio_keeps_its_settings_under_google() {
+        let t = Temp::new("as");
+        let home = &t.0;
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let (config, plugins) = jetbrains_layout(studio, home);
+        for name in ["AndroidStudio2025.1.1", "AndroidStudioPreview2026.1.1", "AndroidStudioX", "IntelliJIdea2025.1"] {
+            fs::create_dir_all(config.join(name)).unwrap();
+        }
+        fs::create_dir_all(home.join(if cfg!(target_os = "macos") { "Library/Application Support/JetBrains/IdeaIC2025.1" } else { ".config/JetBrains/IdeaIC2025.1" })).unwrap();
+        let dirs = jetbrains_dirs(studio, home);
+        assert_eq!(dirs, vec![plugins("AndroidStudio2025.1.1"), plugins("AndroidStudioPreview2026.1.1")]);
+        let linux = home.join(".local/share/Google/AndroidStudio2025.1.1");
+        let mac = home.join("Library/Application Support/Google/AndroidStudio2025.1.1/plugins");
+        assert_eq!(dirs[0], if cfg!(target_os = "macos") { mac } else { linux });
+        assert!(jetbrains_dirs(&JETBRAINS[0], home).iter().all(|d| d.to_string_lossy().contains("JetBrains")), "IntelliJ stays under JetBrains");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn android_studio_is_found_where_its_download_is_unpacked() {
+        let t = Temp::new("as-launcher");
+        let home = &t.0;
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let (launchers, _) = jetbrains_fallbacks(studio, home);
+        assert!(launchers.contains(&PathBuf::from("/usr/local/android-studio/bin/studio.sh")));
+        assert!(launchers.contains(&PathBuf::from("/snap/bin/android-studio")));
+        fs::create_dir_all(home.join("android-studio/bin")).unwrap();
+        fs::write(home.join("android-studio/bin/studio.sh"), "").unwrap();
+        let (launchers, _) = jetbrains_fallbacks(studio, home);
+        assert_eq!(launchers.into_iter().find(|p| p.is_file()), Some(home.join("android-studio/bin/studio.sh")));
+        fs::create_dir_all(home.join("idea/bin")).unwrap();
+        fs::write(home.join("idea/bin/idea.sh"), "").unwrap();
+        let (launchers, _) = jetbrains_fallbacks(&JETBRAINS[0], home);
+        assert!(!launchers.iter().any(|p| p.starts_with(home)), "only Android Studio is looked for in home");
+    }
+
+    #[test]
+    fn a_launcher_counts_only_when_its_product_info_names_the_ide() {
+        let t = Temp::new("product-info");
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let install = |folder: &str, data: Option<&str>| {
+            let root = t.0.join(folder);
+            let (launcher, info) = if cfg!(target_os = "macos") {
+                (root.join("Contents/MacOS/studio"), root.join("Contents/Resources/product-info.json"))
+            } else if cfg!(windows) {
+                (root.join("bin/studio64.exe"), root.join("product-info.json"))
+            } else {
+                (root.join("bin/studio.sh"), root.join("product-info.json"))
+            };
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            fs::write(&launcher, "").unwrap();
+            if let Some(d) = data {
+                fs::create_dir_all(info.parent().unwrap()).unwrap();
+                fs::write(&info, format!(r#"{{"name":"x","dataDirectoryName":"{d}"}}"#)).unwrap();
+            }
+            launcher
+        };
+        // Newest name first, the way install folders are read: WordPress's Studio.app comes before Android Studio.
+        let wordpress = install("Studio.app", None);
+        let platform = install("Android Studio for Platform.app", Some("AndroidStudioForPlatform2025.1"));
+        let preview = install("Android Studio Preview.app", Some("AndroidStudioPreview2026.3"));
+        let stable = install("Android Studio.app", Some("AndroidStudio2026.2"));
+        let found = installs_of(studio, [wordpress.clone(), platform, preview.clone(), stable.clone(), stable.clone()], vec![]);
+        assert_eq!(found, vec![(preview, Some("AndroidStudioPreview2026.3".into())), (stable, Some("AndroidStudio2026.2".into()))]);
+        let script = t.0.join("scripts/studio");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        assert_eq!(installs_of(studio, [wordpress], vec![script.clone()]), vec![(script, None)], "only Toolbox's script is left");
+    }
+
+    #[test]
+    fn a_snap_command_leads_to_the_ide_in_the_snap() {
+        assert_eq!(product_root(Path::new("/snap/bin/android-studio")), Some(PathBuf::from("/snap/android-studio/current")));
+        let t = Temp::new("roots");
+        let launcher = t.0.join("WebStorm/bin/webstorm.sh");
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, "").unwrap();
+        assert_eq!(product_root(&launcher), Some(fs::canonicalize(t.0.join("WebStorm")).unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_never_ends_is_stopped() {
+        let t = Temp::new("hang");
+        let cli = t.0.join("idea");
+        script(&cli, "sleep 30");
+        let start = Instant::now();
+        assert!(run(&cli, &["installPlugins", JETBRAINS_PLUGIN], Duration::from_secs(1)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn an_open_ide_is_waited_for_and_each_failing_editor_gets_three_tries() {
+        let mut tries = BTreeMap::new();
+        let run = |tries: &mut BTreeMap<String, u32>, went: Vec<(&str, Went)>| settle(tries, went.into_iter().map(|(k, w)| (k.to_string(), w)));
+        assert!(run(&mut tries, vec![("VS Code", Went::Added)]));
+        assert!(!run(&mut tries, vec![("studio", Went::Open), ("idea", Went::Failed)]), "an open IDE uses no try");
+        assert!(!run(&mut tries, vec![("studio", Went::Open), ("idea", Went::Failed)]));
+        assert!(!run(&mut tries, vec![("studio", Went::Open), ("idea", Went::Failed)]));
+        assert_eq!(tries.get("idea"), Some(&3));
+        assert_eq!(tries.get("studio"), None);
+        // Out of tries, idea isn't run again: only the open one is left, and it's added once it's closed.
+        assert!(!run(&mut tries, vec![("studio", Went::Open)]));
+        assert!(run(&mut tries, vec![("studio", Went::Added)]));
+        let mut tries = BTreeMap::new();
+        assert!(!run(&mut tries, vec![("cursor", Went::Failed)]));
+        assert!(!run(&mut tries, vec![("cursor", Went::Failed)]));
+        assert!(run(&mut tries, vec![("cursor", Went::Failed)]), "three failures and it's done");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_turned_away_means_the_ide_is_open() {
+        let t = Temp::new("open-ide");
+        let cli = t.0.join("studio.sh");
+        script(&cli, "exit 1");
+        let plugins = t.0.join("plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        let config = t.0.join("AndroidStudio2026.2");
+        fs::create_dir_all(&config).unwrap();
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let e = add_jetbrains(studio, &cli, Some(&plugins), Some(&config), &t.0).unwrap_err();
+        assert!(!e.is::<Open>(), "with the IDE closed the launcher itself failed (offline, say): {e:#}");
+        fs::write(config.join(".lock"), "4242").unwrap();
+        let e = add_jetbrains(studio, &cli, Some(&plugins), Some(&config), &t.0).unwrap_err();
+        assert!(e.is::<Open>(), "{e:#}");
+        let e = add_jetbrains(studio, &t.0.join("gone.sh"), Some(&plugins), Some(&config), &t.0).unwrap_err();
+        assert!(!e.is::<Open>(), "a launcher that isn't there is no open IDE");
+    }
+
+    #[test]
+    fn a_plugin_kairos_added_before_is_not_put_back() {
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let folder = PathBuf::from("/home/someone/.local/share/Google/AndroidStudio2026.2");
+        let ide = |folder: &Path| Missing { name: studio.name, cli: "studio.sh".into(), jetbrains: Some(studio), plugins: None, folder: Some(folder.into()), config: None };
+        let code = Missing { name: "VS Code", cli: "code".into(), jetbrains: None, plugins: None, folder: None, config: None };
+        let added = vec![
+            Added::Extension { editor: "VS Code".into(), cli: "/usr/bin/code".into(), id: EXTENSION.into() },
+            Added::Folder { editor: "Android Studio".into(), path: folder.join("WakaTime") },
+        ];
+        assert!(added_before(&code, &added));
+        assert!(added_before(&ide(&folder), &added));
+        assert!(!added_before(&ide(&folder.with_file_name("AndroidStudio2026.3")), &added), "a new version's folder gets it");
+        assert!(!added_before(&Missing { name: "Cursor", ..code }, &added));
+        assert!(!added_before(&ide(&folder), &[]));
     }
 
     #[test]

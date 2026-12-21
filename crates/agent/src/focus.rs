@@ -6,7 +6,7 @@ use std::time::Duration;
 use kairos_core::event::{App, Class, Event, Kind, Testing};
 
 use crate::browser::BrowserState;
-use crate::classify::{agent_app, runs_children};
+use crate::classify::{agent_app, runs_children, Terminal};
 use crate::exclusions::Excluded;
 use crate::frames::{self, Place, Target};
 use crate::godot;
@@ -49,7 +49,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 let mut c = platform::classify(fg, &ex);
                 // While frames are on, a making app is a window of its own class, in the project of the file its title
                 // names. A file in an excluded folder leaves it Other, so no frames are taken of it.
-                if c.class == Class::Other && frames::making_app(&c.app, &fg.wclass).is_some() {
+                if c.class == Class::Other && c.terminal != Terminal::Yes && frames::making_app(&c.app, &fg.wclass).is_some() {
                     match frames::of_title(&fg.title, &ex) {
                         Place::Excluded => {}
                         Place::Project(p) => (c.class, c.project) = (Class::Making, Some(p)),
@@ -70,10 +70,11 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     class: c.class,
                     project: c.project.as_ref().map(|p| p.id.clone()),
                     testing: c.testing,
+                    terminal: c.terminal.has_shell(),
                     since: now(),
                 }));
                 let app = agent_app(&c.app, &fg.wclass);
-                if runs_children(&c.app, &fg.wclass) || matches!(app, Some(App::OpencodeDesktop | App::AntigravityApp)) {
+                if c.terminal.has_shell() || runs_children(&c.app, &fg.wclass) || matches!(app, Some(App::OpencodeDesktop | App::AntigravityApp)) {
                     recheck = RECHECK_HOST;
                 }
                 if let Some(p) = &c.project {

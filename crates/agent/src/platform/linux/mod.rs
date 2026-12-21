@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use kairos_core::exclude::Exclusions;
 
-use crate::classify::{classify_with, Classified};
+use crate::classify::{classify_with, terminal_window, Classified};
 use crate::platform::{ttys, Backends, Foreground, Sinks};
 
 pub use capture::{capture, pointer, pointer_every};
@@ -34,10 +34,11 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 
 pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
     let mut snap = procs::ProcFs::scan();
+    let terminal = terminal_window(&snap, fg.pid, &fg.wclass);
     if !fg.sessions.is_empty() {
         snap.show(fg.pid, &fg.sessions);
     }
-    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, terminal, ex)
 }
 
 pub fn godot_holds(dir: &Path) -> bool {

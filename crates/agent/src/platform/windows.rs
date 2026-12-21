@@ -30,7 +30,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::classify::{
-    classify_with, is_agent_title, is_console_host, normalize, prompt_folder, titles_matter, Classified, Procs, Tree, CONSOLE_WINDOW,
+    classify_with, is_agent_title, is_console_host, normalize, prompt_folder, terminal_window, titles_matter, Classified, Procs, Tree,
+    CONSOLE_WINDOW,
 };
 use crate::diag::diag;
 use crate::platform::tabs::{ActiveTabs, Tab};
@@ -411,11 +412,12 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
     let mut snap = Snapshot::default();
     snap.refresh();
+    let terminal = terminal_window(&snap, fg.pid, &fg.wclass);
     if !fg.sessions.is_empty() {
         let shown: Vec<u32> = fg.sessions.iter().flat_map(|&root| snap.session(root)).collect();
         snap.tree.show(fg.pid, &shown);
     }
-    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, terminal, ex)
 }
 
 pub fn godot_holds(dir: &Path) -> bool {

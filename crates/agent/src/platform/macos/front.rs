@@ -13,7 +13,7 @@ use objc2_core_graphics::{
 /// without becoming the active app (see `classify::panel_in_front`).
 pub fn front_windows() -> (Option<(u32, u64)>, Vec<(u32, u64)>) {
     let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+    let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else { return (None, Vec::new()) };
     // SAFETY: CGWindowListCopyWindowInfo returns an array of window dictionaries keyed by CFString.
     let windows = unsafe { list.cast_unchecked::<CFDictionary<CFString, CFType>>() };
     // SAFETY: immutable CFString constants exported by CoreGraphics.

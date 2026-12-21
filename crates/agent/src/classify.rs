@@ -272,6 +272,15 @@ fn runs_a_shell<P: Procs>(_p: &P, _pid: u32) -> bool {
     false
 }
 
+/// The window that has the keyboard, given the topmost normal window and the big panels floating above it (macOS): a
+/// terminal's panel (`keys`: the app's terminal took the last keystroke) when the normal window in front isn't the same
+/// app's. When it is, the keys may have gone to that window instead (typing in an app makes it the active one, its
+/// window on top), so the normal window keeps it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn panel_in_front(normal: Option<(u32, u64)>, panels: &[(u32, u64)], keys: impl Fn(u32) -> bool) -> Option<(u32, u64)> {
+    panels.iter().copied().find(|&(pid, _)| normal.is_none_or(|(n, _)| n != pid) && keys(pid)).or(normal)
+}
+
 /// Whether the window is a terminal's: a console window, a listed terminal, or another app that runs a shell. Browsers,
 /// editors (whose built-in terminals are their own) and agent apps run shells too and stay what they are.
 pub fn is_terminal_window<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str) -> bool {
@@ -1372,6 +1381,18 @@ mod tests {
         let f = Fake { untyped: vec![1], ..f };
         let c = classify_with(&f, 10, "com.vorssaint.utils.dev", "");
         assert_eq!((c.class, c.terminal), (Class::Other, false), "its shell didn't take the last keystroke");
+    }
+
+    #[test]
+    fn a_panel_is_in_front_only_while_its_app_has_the_keys_and_not_its_own_normal_window() {
+        let (chrome, iterm, notch) = ((1, 10), (2, 20), (3, 30));
+        let typed_in = |app: u32| move |pid: u32| pid == app;
+        assert_eq!(panel_in_front(Some(chrome), &[notch], typed_in(3)), Some(notch));
+        assert_eq!(panel_in_front(Some(chrome), &[notch], typed_in(1)), Some(chrome), "typing went to the browser");
+        assert_eq!(panel_in_front(None, &[notch], typed_in(3)), Some(notch));
+        let pinned = (2, 21);
+        assert_eq!(panel_in_front(Some(iterm), &[pinned], typed_in(2)), Some(iterm), "its own window may have the keys");
+        assert_eq!(panel_in_front(Some(chrome), &[pinned, notch], typed_in(3)), Some(notch));
     }
 
     #[test]

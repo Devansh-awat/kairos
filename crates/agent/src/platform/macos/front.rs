@@ -9,9 +9,9 @@ use objc2_core_graphics::{
 /// The owner pid and number of the window in front. Neither needs Screen Recording permission (only window names do,
 /// and they are never asked for).
 ///
-/// That's the topmost normal window, unless a terminal (`terminal` says which apps are) shows a big panel floating above
-/// the normal windows: a drop-down or notch terminal, which takes the keyboard without becoming the active app.
-pub fn front_window(terminal: impl Fn(u32) -> bool) -> Option<(u32, u64)> {
+/// Also the big panels floating above the normal windows, topmost first: a drop-down or notch terminal takes the keyboard
+/// without becoming the active app (see `classify::panel_in_front`).
+pub fn front_windows() -> (Option<(u32, u64)>, Vec<(u32, u64)>) {
     let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
     // SAFETY: CGWindowListCopyWindowInfo returns an array of window dictionaries keyed by CFString.
@@ -37,7 +37,7 @@ pub fn front_window(terminal: impl Fn(u32) -> bool) -> Option<(u32, u64)> {
         }
         Some((pid, window))
     });
-    panels.into_iter().find(|&(pid, _)| terminal(pid)).or(front)
+    (front, panels)
 }
 
 /// Whether a window's bounds are a terminal's size rather than a strip, a badge or a collapsed island.

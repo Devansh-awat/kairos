@@ -49,7 +49,7 @@ const EDITORS: &[&str] = &[
     "code", "code-oss", "vscode", "codium", "vscodium", "cursor", "windsurf", "zed", "zeditor",
     "zed-editor", "dev.zed.zed", "nvim", "neovide", "vim", "gvim", "nano", "helix", "hx", "emacs",
     "kak", "micro", "lapce", "kate", "gedit", "sublime_text", "idea", "pycharm", "webstorm", "clion",
-    "goland", "rustrover", "phpstorm", "rider", "datagrip", "godot", "godot4", "idea64", "pycharm64",
+    "goland", "rustrover", "phpstorm", "rider", "datagrip", "godot", "godot4", "org.godotengine.godot", "idea64", "pycharm64",
     "webstorm64", "rustrover64", "clion64", "goland64", "phpstorm64", "rider64", "datagrip64",
     "notepad++", "devenv", "xcode", "com.apple.dt.xcode", "com.microsoft.vscode", "com.microsoft.vscodeinsiders",
     "com.vscodium", "com.exafunction.windsurf", "com.google.android.studio",
@@ -226,9 +226,15 @@ pub fn is_agent_title(title: &str) -> bool {
         || AGENT_CLIS.iter().filter(|n| !matches!(**n, "pi" | "amp" | "fx")).any(|n| lower.contains(n))
 }
 
+const GODOT: &[&str] = &["godot", "godot4", "org.godotengine.godot"];
+
 /// An editor by its executable or window class alone (a JetBrains IDE started through java needs its command line too).
 pub fn is_editor_app(name: &str, wclass: &str) -> bool {
     is_one_of(EDITORS, name) || is_one_of(EDITORS, wclass) || wclass.starts_with("jetbrains-")
+}
+
+fn is_godot(name: &str, wclass: &str) -> bool {
+    is_one_of(GODOT, name) || is_one_of(GODOT, &wclass.to_lowercase())
 }
 
 /// Whether a window's title can change how it's classified: a browser tab titled as an agent session, or the folder an
@@ -653,6 +659,85 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     }
 }
 
+struct GodotRun {
+    manager: bool,
+    editor: bool,
+    path: Option<PathBuf>,
+    file: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+}
+
+fn godot_run<P: Procs>(p: &P, pid: u32, args: &[String]) -> GodotRun {
+    let cwd = p.cwd(pid);
+    let resolve = |raw: &str| match &cwd {
+        Some(b) => b.join(raw),
+        None => PathBuf::from(raw),
+    };
+    let mut run = GodotRun { manager: false, editor: false, path: None, file: None, cwd: None };
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--project-manager" | "-p" => run.manager = true,
+            "--editor" | "-e" => run.editor = true,
+            "--path" => {
+                if let Some(v) = it.next() {
+                    run.path = Some(resolve(v));
+                }
+            }
+            s if s.starts_with("--path=") => {
+                run.path = Some(resolve(&s["--path=".len()..]));
+            }
+            s if !s.starts_with('-') => {
+                let p = resolve(s);
+                if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.godot")) {
+                    run.file = p.parent().map(Path::to_path_buf);
+                }
+            }
+            _ => {}
+        }
+    }
+    run.cwd = cwd;
+    run
+}
+
+/// Whether a running Godot has the project at `dir` open, its editor or a game run from it. Godot writes the settings
+/// it loaded back to project.godot, so Kairos changes that file only while none does. A Godot whose command line
+/// can't be read counts as having it open.
+pub fn godot_holds<P: Procs>(p: &P, dir: &Path) -> bool {
+    let want = dir.canonicalize().ok();
+    let same = |d: &Path| d == dir || (want.is_some() && d.canonicalize().ok() == want);
+    p.tree().pids().filter(|&pid| is_godot(&p.name(pid), "")).any(|pid| {
+        let args = p.cmdline(pid);
+        if args.is_empty() {
+            return true;
+        }
+        let run = godot_run(p, pid, &args);
+        !run.manager && [run.file, run.path, run.cwd].iter().flatten().any(|d| same(d))
+    })
+}
+
+fn godot_editor_dir<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<PathBuf> {
+    let run = godot_run(p, pid, &p.cmdline(pid));
+    if run.manager {
+        return None;
+    }
+    // Godot moves into the project folder it's given, so a relative --path no longer resolves from its folder.
+    let dir = if let Some(d) = run.file {
+        d
+    } else if run.editor {
+        run.path.filter(|d| d.join("project.godot").is_file()).or(run.cwd)?
+    } else {
+        return None;
+    };
+    if !dir.join("project.godot").is_file() || g.ex.covers(&dir) || tool_folder(&dir) {
+        return None;
+    }
+    if project_of(&dir).is_some_and(|proj| g.ex.covers(&proj.root)) {
+        return None;
+    }
+    Some(dir)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Classified {
     pub class: Class,
@@ -661,6 +746,7 @@ pub struct Classified {
     pub testing: Option<Testing>,
     /// A terminal's window, listed or not: frames never takes a picture of one.
     pub terminal: bool,
+    pub godot_project: Option<PathBuf>,
 }
 
 pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &Exclusions) -> Classified {
@@ -669,10 +755,12 @@ pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &
     let terminal = is_terminal_window(p, pid, &app, wclass);
     let (class, project) = classify_parts(p, pid, &app, wclass, title, terminal, &g);
     if g.hit.get() {
-        return Classified { class: Class::Other, project: None, app, testing: None, terminal };
+        return Classified { class: Class::Other, project: None, app, testing: None, terminal, godot_project: None };
     }
     let testing = if class == Class::Testing { g.tested.get() } else { None };
-    Classified { class, project, app, testing, terminal }
+    // By program name only: `godot_holds` finds Godot by name, so a Godot it can't find must not get the addon.
+    let godot_project = (class == Class::Editor && is_godot(&app, "")).then(|| godot_editor_dir(p, pid, &g)).flatten();
+    Classified { class, project, app, testing, terminal, godot_project }
 }
 
 fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, terminal: bool, g: &Guard) -> (Class, Option<Project>) {
@@ -1468,5 +1556,85 @@ mod tests {
         for (name, wclass, app) in cases {
             assert_eq!(agent_app(name, wclass), app, "{name} {wclass}");
         }
+    }
+
+    #[test]
+    fn godot_editor_finds_the_open_project_but_skips_manager_game_and_excluded() {
+        let base = scratch().join(format!("kairos-classify-godot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let standalone = base.join("game");
+        let monorepo = base.join("repo");
+        let sub = monorepo.join("client");
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::write(standalone.join("project.godot"), "config_version=5\n").unwrap();
+        std::fs::create_dir_all(monorepo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("project.godot"), "config_version=5\n").unwrap();
+
+        let none = Exclusions::default();
+        let editor = Fake::new(&[(1, 0, "Godot_v4.5-stable_win64.exe")]).args(1, &["Godot_v4.5-stable_win64.exe", "--path", standalone.to_str().unwrap(), "--editor"]);
+        assert_eq!(super::classify_with(&editor, 1, "", "My Game - Godot Engine", &none).godot_project, Some(standalone.clone()));
+
+        let nested = Fake::new(&[(1, 0, "godot")]).args(1, &["godot", "--path", sub.to_str().unwrap(), "--editor"]);
+        let c = super::classify_with(&nested, 1, "Godot", "Client - Godot Engine", &none);
+        assert_eq!(c.godot_project, Some(sub.clone()));
+
+        let by_file = Fake::new(&[(1, 0, "godot4")]).args(1, &["godot4", standalone.join("project.godot").to_str().unwrap()]);
+        assert_eq!(super::classify_with(&by_file, 1, "", "", &none).godot_project, Some(standalone.clone()));
+
+        let by_cwd = Fake::new(&[(1, 0, "godot")]).cwd(1, &standalone).args(1, &["godot", "-e"]);
+        assert_eq!(super::classify_with(&by_cwd, 1, "", "", &none).godot_project, Some(standalone.clone()));
+
+        let manager = Fake::new(&[(1, 0, "godot")]).cwd(1, &standalone).args(1, &["godot", "--project-manager"]);
+        assert_eq!(super::classify_with(&manager, 1, "", "Godot Engine - Project Manager", &none).godot_project, None);
+
+        let running_game = Fake::new(&[(1, 0, "godot")]).args(1, &["godot", "--path", standalone.to_str().unwrap(), "--remote-debug", "tcp://127.0.0.1:6007"]);
+        assert_eq!(super::classify_with(&running_game, 1, "", "My Game (DEBUG)", &none).godot_project, None);
+
+        let ex = excluding(&base.join("ex"), &[monorepo.clone()]);
+        assert_eq!(super::classify_with(&nested, 1, "Godot", "", &ex).godot_project, None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn godot_holds_a_project_while_its_editor_or_game_runs() {
+        let base = scratch().join(format!("kairos-classify-godot-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let game = base.join("game");
+        let other = base.join("other");
+        for dir in [&game, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("project.godot"), "config_version=5\n").unwrap();
+        }
+        let g = game.to_str().unwrap();
+        let holds = |f: &Fake, dir: &Path| super::godot_holds(f, dir);
+
+        let editor = Fake::new(&[(1, 0, "Godot_v4.5-stable_win64.exe"), (2, 0, "code")])
+            .args(1, &["Godot_v4.5-stable_win64.exe", "--path", g, "--editor"])
+            .args(2, &["code", g]);
+        assert!(holds(&editor, &game));
+        assert!(!holds(&editor, &other));
+
+        let by_file = Fake::new(&[(1, 0, "godot4")]).args(1, &["godot4", game.join("project.godot").to_str().unwrap()]);
+        assert!(holds(&by_file, &game));
+        let by_cwd = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "-e"]);
+        assert!(holds(&by_cwd, &game));
+        let running_game = Fake::new(&[(1, 0, "godot")]).args(1, &["godot", "--path", g, "--remote-debug", "tcp://127.0.0.1:6007"]);
+        assert!(holds(&running_game, &game));
+
+        let manager = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "--project-manager"]);
+        assert!(!holds(&manager, &game));
+        // Godot has moved into the project, so `--path game` from its folder would read game/game.
+        let relative = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "--path", "game", "--editor"]);
+        assert!(holds(&relative, &game));
+        assert_eq!(super::classify_with(&relative, 1, "", "", &Exclusions::default()).godot_project, Some(game.clone()));
+        // Found by window class only: `godot_holds` couldn't see it close, so it gets no addon.
+        let renamed = Fake::new(&[(1, 0, "myeditor")]).args(1, &["myeditor", "--path", g, "--editor"]);
+        assert_eq!(super::classify_with(&renamed, 1, "Godot", "", &Exclusions::default()).godot_project, None);
+        let unreadable = Fake::new(&[(1, 0, "godot")]);
+        assert!(holds(&unreadable, &game) && holds(&unreadable, &other));
+        let no_godot = Fake::new(&[(2, 0, "code")]).args(2, &["code", g]);
+        assert!(!holds(&no_godot, &game));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

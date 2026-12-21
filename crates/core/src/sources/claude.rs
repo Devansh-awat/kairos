@@ -96,13 +96,13 @@ pub(crate) fn started_name(log: &Path) -> Option<String> {
     log.parent()?.file_name()?.to_str().map(str::to_string)
 }
 
-
-/// This computer's home folder, or one like a home on another (`/home/ada`, `/Users/ada`, `/root`): a session there may be
-/// running on a server whose logs are read here.
-fn is_home(dir: &Path) -> bool {
-    dirs::home_dir().is_some_and(|h| h == dir)
-        || dir == Path::new("/root")
-        || dir.parent().is_some_and(|p| p == Path::new("/home") || p == Path::new("/Users"))
+/// The folder a turn is filed under. A log's cwd follows the agent's `cd`, while the window it was typed in stays where
+/// the session started, and Claude Code names the log's folder after that start folder: turns are filed there while the
+/// cwd is inside it. Not when the start folder has no project (a home, ~/Projects, the Desktop): a terminal there shows
+/// none and fits any turn, so the folder the agent moved to names it.
+pub(crate) fn filed_under(started: Option<&str>, cwd: &Path) -> PathBuf {
+    let start = cwd.ancestors().find(|a| started.is_some_and(|s| log_folder_name(a) == s));
+    start.filter(|s| crate::project::project_of(s).is_some()).unwrap_or(cwd).to_path_buf()
 }
 
 // How Claude Code names a folder's log folder: every UTF-16 unit that isn't an ASCII letter or digit becomes a dash.
@@ -170,13 +170,8 @@ impl Turn {
         }
     }
 
-    // A log's cwd follows the agent's `cd`, while the window it was typed in stays where it was started. Claude Code names
-    // the log's folder after that start folder, so turns are filed there when the cwd is inside it. Not when that's a home
-    // folder: it's never a project, and a terminal there with none fits any, so the folder the agent moved to names it.
     fn start(&self) -> Option<PathBuf> {
-        let cwd = self.cwd.as_ref()?;
-        let start = cwd.ancestors().find(|a| self.started.as_deref().is_some_and(|s| log_folder_name(a) == s));
-        Some(start.filter(|s| !is_home(s)).unwrap_or(cwd).to_path_buf())
+        Some(filed_under(self.started.as_deref(), self.cwd.as_ref()?))
     }
 
     // An open turn that keeps what belongs to the log rather than the turn.
@@ -1070,23 +1065,33 @@ mod tests {
 
     #[test]
     fn turns_stay_in_the_folder_the_session_started_in_after_a_cd() {
+        // The session started in a project (a folder with .git) and the agent moved into p in it.
         let dir = std::env::temp_dir().join(format!("kairos-claude-started-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("-w")).unwrap();
-        let f = dir.join("-w/s1.jsonl");
+        let w = dir.join("w");
+        std::fs::create_dir_all(w.join(".git")).unwrap();
+        std::fs::create_dir_all(w.join("p")).unwrap();
+        let logs = dir.join("logs").join(log_folder_name(&w));
+        std::fs::create_dir_all(&logs).unwrap();
+        let f = logs.join("s1.jsonl");
         std::fs::write(&f, "").unwrap();
-        let mut src = Claude::new(vec![dir.clone()]);
+        let mut src = Claude::new(vec![dir.join("logs")]);
         assert!(src.poll().is_empty());
-        let commit = bash("b1", "git commit -m x");
-        let done = bash_result("b1", "[main abc1234] x\n", false);
+        let json = |p: &Path| serde_json::to_string(p).unwrap();
+        let prompt = P.replace("\"/w/p\"", &json(&w.join("p")));
+        let commit = bash("b1", "git commit -m x").replace("\"/w/p\"", &json(&w.join("p")));
+        let done = bash_result("b1", "[main abc1234] x\n", false).replace("\"/w/p\"", &json(&w.join("p")));
+        let reply = DONE.replace("\"/w/p\"", &json(&w.join("p")));
         let outside = P.replace("/w/p", "/x/y").replace("10:00:00", "10:05:00");
-        std::fs::write(&f, format!("{P}\n{commit}\n{done}\n{DONE}\n{outside}\n")).unwrap();
+        std::fs::write(&f, format!("{prompt}\n{commit}\n{done}\n{reply}\n{outside}\n")).unwrap();
         let out = src.poll();
         let at: Vec<(&str, Option<&Path>)> = out.iter().map(|f| (f.kind.name(), f.cwd.as_deref())).collect();
-        let (w, p, y) = (Some(Path::new("/w")), Some(Path::new("/w/p")), Some(Path::new("/x/y")));
+        let (p, y) = (w.join("p"), Path::new("/x/y"));
+        let (w, p, y) = (Some(w.as_path()), Some(p.as_path()), Some(y));
         assert_eq!(at, [("prompt", w), ("agent_start", w), ("agent_commit", p), ("reply_done", w), ("prompt", y)]);
         let _ = std::fs::remove_dir_all(&dir);
 
+        let p = Some(Path::new("/w/p"));
         assert_eq!(run(&[P])[0].cwd.as_deref(), p, "no log folder name, the cwd as before");
 
         let dir = std::env::temp_dir().join(format!("kairos-claude-home-{}", std::process::id()));
@@ -1100,7 +1105,7 @@ mod tests {
         let in_repo = P.replace("/w/p", "/home/ada/app/src").replace("10:00:00", "10:05:00");
         std::fs::write(&f, format!("{in_home}\n{DONE}\n{in_repo}\n")).unwrap();
         let prompts: Vec<_> = src.poll().into_iter().filter(|f| f.kind.name() == "prompt").map(|f| f.cwd).collect();
-        assert_eq!(prompts, [Some(PathBuf::from("/home/ada")), Some(PathBuf::from("/home/ada/app/src"))], "a home start doesn't hold turns");
+        assert_eq!(prompts, [Some(PathBuf::from("/home/ada")), Some(PathBuf::from("/home/ada/app/src"))], "a start folder with no project doesn't hold turns");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(log_folder_name(Path::new("/home/cool/Documents/active/obayy.dev")), "-home-cool-Documents-active-obayy-dev");
         assert_eq!(log_folder_name(Path::new("/w/001 Voice é😀")), "-w-001-Voice----");

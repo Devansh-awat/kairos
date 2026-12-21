@@ -180,7 +180,7 @@ fn forget_added(data: &Path, remove: bool) -> Vec<String> {
 fn take_out(added: &Added) -> bool {
     match added {
         Added::Extension { cli, id, .. } => !cli.exists() || code(cli, &["--uninstall-extension", id], CHANGE_WAIT).is_some(),
-        Added::Folder { path, .. } => !path.exists() || fs::remove_dir_all(path).is_ok(),
+        Added::Folder { path, .. } => !path.exists() || if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }.is_ok(),
     }
 }
 
@@ -209,7 +209,7 @@ fn missing(home: &Path) -> Vec<Missing> {
     }
     for ide in &JETBRAINS {
         let Some(cli) = jetbrains_cli(ide, home) else { continue };
-        if jetbrains_dirs(ide, home).last().is_some_and(|newest| wakatime_folders(newest).is_empty()) {
+        if jetbrains_dirs(ide, home).last().is_some_and(|newest| wakatime_plugins(newest).is_empty()) {
             out.push(Missing { name: ide.name, cli, jetbrains: Some(ide) });
         }
     }
@@ -225,12 +225,12 @@ fn add_extension(editor: &str, cli: &Path) -> Result<Added> {
 }
 
 fn add_jetbrains(ide: &JetBrains, cli: &Path, home: &Path) -> Result<Added> {
-    let before: Vec<PathBuf> = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_folders(d)).collect();
+    let before: Vec<PathBuf> = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_plugins(d)).collect();
     let ran = run(cli, &["installPlugins", JETBRAINS_PLUGIN]);
     let deadline = Instant::now() + if ran { JETBRAINS_WAIT } else { Duration::ZERO };
     let mut waiting = false;
     let new = loop {
-        let new = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_folders(d)).find(|p| !before.contains(p));
+        let new = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_plugins(d)).find(|p| !before.contains(p));
         if new.is_some() || Instant::now() >= deadline {
             break new;
         }
@@ -303,10 +303,12 @@ fn jetbrains_dirs(ide: &JetBrains, home: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, name)| plugins(&name)).collect()
 }
 
-fn wakatime_folders(plugins: &Path) -> Vec<PathBuf> {
+/// A plugin is a folder or, like WakaTime from the marketplace, a single jar.
+fn wakatime_plugins(plugins: &Path) -> Vec<PathBuf> {
     let Ok(dir) = fs::read_dir(plugins) else { return Vec::new() };
     let wakatime = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("wakatime"));
-    dir.flatten().map(|e| e.path()).filter(|p| p.is_dir() && wakatime(p)).collect()
+    let plugin = |p: &Path| p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+    dir.flatten().map(|e| e.path()).filter(|p| wakatime(p) && plugin(p)).collect()
 }
 
 fn code_fallbacks(c: &Code, home: &Path) -> Vec<PathBuf> {
@@ -509,7 +511,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn jetbrains_versions_and_their_wakatime_folders() {
+    fn jetbrains_versions_and_their_wakatime_plugins() {
         let t = Temp::new("jb");
         let home = &t.0;
         let idea = &JETBRAINS[0];
@@ -525,8 +527,14 @@ mod tests {
         assert_eq!(dirs[1], if cfg!(target_os = "macos") { mac } else { linux });
         fs::create_dir_all(dirs[1].join("WakaTime")).unwrap();
         fs::create_dir_all(dirs[1].join("rust")).unwrap();
-        assert_eq!(wakatime_folders(&dirs[1]), vec![dirs[1].join("WakaTime")]);
-        assert!(wakatime_folders(&dirs[0]).is_empty());
+        assert_eq!(wakatime_plugins(&dirs[1]), vec![dirs[1].join("WakaTime")]);
+        assert!(wakatime_plugins(&dirs[0]).is_empty());
+        fs::create_dir_all(&dirs[0]).unwrap();
+        fs::write(dirs[0].join("WakaTime.jar"), "").unwrap();
+        fs::write(dirs[0].join("rust.jar"), "").unwrap();
+        fs::write(dirs[0].join("WakaTime.jar.bak"), "").unwrap();
+        fs::write(dirs[0].join("wakatime.log"), "").unwrap();
+        assert_eq!(wakatime_plugins(&dirs[0]), vec![dirs[0].join("WakaTime.jar")]);
     }
 
     #[test]
@@ -571,11 +579,18 @@ mod tests {
         let folder = t.0.join("plugins").join("WakaTime");
         fs::create_dir_all(&folder).unwrap();
         record(&data, Added::Folder { editor: "PyCharm".into(), path: folder.clone() }).unwrap();
-        assert_eq!(load(&data), vec![a, Added::Folder { editor: "PyCharm".into(), path: folder.clone() }]);
+        let jar = t.0.join("plugins").join("WakaTime.jar");
+        fs::write(&jar, "").unwrap();
+        record(&data, Added::Folder { editor: "WebStorm".into(), path: jar.clone() }).unwrap();
+        assert_eq!(
+            load(&data),
+            vec![a, Added::Folder { editor: "PyCharm".into(), path: folder.clone() }, Added::Folder { editor: "WebStorm".into(), path: jar.clone() }]
+        );
 
         assert!(load(&data).iter().all(take_out));
         assert_eq!(fs::read_to_string(&log).unwrap(), format!("--install-extension {EXTENSION}\n--uninstall-extension {EXTENSION}\n"));
         assert!(!folder.exists());
+        assert!(!jar.exists());
     }
 
     #[cfg(unix)]

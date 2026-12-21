@@ -94,6 +94,7 @@ pub enum App {
     ClaudeDesktop,
     CodexApp,
     OpencodeDesktop,
+    AntigravityApp,
     #[serde(other)]
     Unknown,
 }

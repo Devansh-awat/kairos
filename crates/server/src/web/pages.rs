@@ -115,13 +115,11 @@ pub fn picked(from: Option<&str>, to: Option<&str>, today: NaiveDate) -> (NaiveD
 }
 
 fn range_label(from: NaiveDate, to: NaiveDate, today: NaiveDate) -> String {
-    let this_year = from.year() == today.year() && to.year() == today.year();
-    let (day, span) = if this_year { ("%a, %b %-d", "%b %-d") } else { ("%a, %b %-d, %Y", "%b %-d, %Y") };
     if from == to {
-        from.format(day).to_string()
-    } else {
-        format!("{} \u{2013} {}", from.format(span), to.format(span))
+        return live::day_label(from, today);
     }
+    let span = if from.year() == today.year() && to.year() == today.year() { "%b %-d" } else { "%b %-d, %Y" };
+    format!("{} \u{2013} {}", from.format(span), to.format(span))
 }
 
 fn preset(from: NaiveDate, to: NaiveDate, today: NaiveDate) -> &'static str {
@@ -387,6 +385,7 @@ struct Me {
     name: String,
     snap: Snapshot,
     snap_json: String,
+    dial_prev: bool,
     all: String,
     timezone: String,
     timezone_set: bool,
@@ -410,10 +409,11 @@ pub struct MeQ {
 pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q): Query<MeQ>) -> Res<Response> {
     let u = &s.user;
     let today = local_day(u.tz(), now());
-    let all = total_since(&st, u.id, None).await?;
-    let snap = live::snapshot(&st, u).await?;
-    let snap_json = serde_json::to_string(&snap)?.replace("</", "<\\/");
     let (from, to) = picked(q.from.as_deref(), q.to.as_deref(), today);
+    let dial_day = (from == to && from < today).then_some(from);
+    let all = total_since(&st, u.id, None).await?;
+    let snap = live::snapshot(&st, u, dial_day).await?;
+    let snap_json = serde_json::to_string(&snap)?.replace("</", "<\\/");
     let summary = summary(&st, u, today, &HashSet::new(), Some((from, to))).await?;
     let tools = tools(&st, u.id, from, to).await?;
 
@@ -448,11 +448,14 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
             }
         })
         .collect();
+    let dial_iso = dial_day.unwrap_or(today).to_string();
+    let dial_prev = summary.picker.as_ref().is_some_and(|p| dial_iso > p.start);
     render(&Me {
         base: Base::new(&st, &ctx, &format!("{} · Kairos", u.username)),
         name: u.display_name.clone().unwrap_or_else(|| u.username.clone()),
         snap,
         snap_json,
+        dial_prev,
         all: short(all),
         timezone: u.timezone.clone(),
         timezone_set,

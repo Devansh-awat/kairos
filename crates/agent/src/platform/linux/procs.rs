@@ -102,6 +102,13 @@ impl Procs for ProcFs {
     fn tty(&self, pid: u32) -> Option<u64> {
         self.ttys.get(&pid).copied()
     }
+
+    fn typed_into(&self, tty: u64) -> bool {
+        // No backend tells keys from other input, so a read within the idle window stands in for the last keystroke.
+        // Linux moves a terminal's read time in 8 s steps (it hides typing rhythm), so allow one more step.
+        let recent = super::presence::IDLE_AFTER.as_secs_f64() + 8.0;
+        tty_atime(tty).is_some_and(|read| read >= crate::now() - recent)
+    }
 }
 
 #[cfg(test)]

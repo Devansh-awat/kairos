@@ -5,7 +5,7 @@ mod procs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kairos_core::exclude::Exclusions;
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
@@ -17,6 +17,7 @@ use crate::{now, Msg};
 
 const POLL: Duration = Duration::from_secs(1);
 const IDLE_SECS: f64 = 60.0;
+const PANEL_RESCAN: Duration = Duration::from_secs(5);
 // kCGAnyInputEventType is the C macro `(CGEventType)(~0)`, which the bindings don't carry.
 const ANY_INPUT: CGEventType = CGEventType(u32::MAX);
 
@@ -51,15 +52,27 @@ fn foreground((pid, window): (u32, u64)) -> Foreground {
 
 fn focus(out: Sender<Option<Foreground>>) {
     let mut seen = None;
+    let mut panel_procs: Option<(Vec<u32>, Instant, procs::LibProc)> = None;
     loop {
-        let front = front::front_window(|pid| {
+        let (normal, panels) = front::front_windows();
+        let front = if panels.is_empty() {
+            panel_procs = None;
+            normal
+        } else {
             use crate::classify::Procs;
-            let snap = procs::LibProc::scan();
-            let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
-            // Only while it takes the keys: a panel left open isn't what's being used once typing goes elsewhere.
-            crate::classify::is_terminal_window(&snap, pid, &snap.name(pid), &wclass)
-                && snap.tree().descendants(pid).into_iter().any(|(c, _)| snap.tty(c).is_some_and(|t| snap.typed_into(t)))
-        });
+            // One scan for the panels on screen, taken again when they change or it's old enough to miss a new shell.
+            let pids: Vec<u32> = panels.iter().map(|&(pid, _)| pid).collect();
+            if panel_procs.as_ref().is_some_and(|(p, at, _)| *p != pids || at.elapsed() >= PANEL_RESCAN) {
+                panel_procs = None;
+            }
+            let (_, _, snap) = panel_procs.get_or_insert_with(|| (pids, Instant::now(), procs::LibProc::scan()));
+            crate::classify::panel_in_front(normal, &panels, |pid| {
+                let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
+                // Only while it takes the keys: a panel left open isn't what's being used once typing goes elsewhere.
+                crate::classify::is_terminal_window(snap, pid, &snap.name(pid), &wclass)
+                    && snap.tree().descendants(pid).into_iter().any(|(c, _)| snap.tty(c).is_some_and(|t| snap.typed_into(t)))
+            })
+        };
         if front != seen {
             seen = front;
             if out.send(front.map(foreground)).is_err() {

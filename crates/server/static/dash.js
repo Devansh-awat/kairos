@@ -259,6 +259,7 @@
       if (e.target.closest('.dial-step')) {
         if (hovering) {
           hovering = false;
+          box.classList.remove('hovering');
           timeEl.textContent = centerText();
           captionEl.textContent = centerCaption();
         }
@@ -268,10 +269,12 @@
       let angle = Math.atan2(e.clientX - rect.left - rect.width / 2, -(e.clientY - rect.top - rect.height / 2));
       if (angle < 0) angle += Math.PI * 2;
       hovering = true;
+      box.classList.add('hovering');
       showHour((angle / (Math.PI * 2)) * 24);
     });
     box.addEventListener('pointerleave', () => {
       hovering = false;
+      box.classList.remove('hovering');
       timeEl.textContent = centerText();
       captionEl.textContent = centerCaption();
     });

@@ -714,13 +714,16 @@ p code {
   font-variant-numeric: tabular-nums;
 }
 
+/* Fixed columns: the caption changes as the ring is hovered, and the arrows must not move with it. */
 .dial-cap {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: 28px 112px 28px;
   align-items: center;
-  justify-content: center;
-  gap: 4px;
   margin-top: 8px;
-  max-width: 100%;
+}
+
+.dial-cap span {
+  justify-self: center;
 }
 
 .dial .mid span {
@@ -732,9 +735,8 @@ p code {
 
 .dial-step {
   pointer-events: auto;
-  flex: 0 0 20px;
-  width: 20px;
-  height: 20px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -760,6 +762,10 @@ p code {
 .dial-step:disabled {
   visibility: hidden;
   pointer-events: none;
+}
+
+.dial.hovering .dial-step {
+  opacity: 0;
 }
 
 .solo {

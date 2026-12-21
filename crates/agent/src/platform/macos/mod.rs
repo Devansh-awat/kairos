@@ -46,22 +46,22 @@ pub fn spawn(sinks: Sinks) -> Backends {
     Backends { focus: "cgwindowlist", idle, ..Backends::NONE }
 }
 
-fn foreground((pid, window): (u32, u64)) -> Foreground {
+fn foreground((pid, window): (u32, u64), sessions: Vec<u32>) -> Foreground {
     let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
-    Foreground { pid, wclass, title: String::new(), sessions: Vec::new(), window }
+    Foreground { pid, wclass, title: String::new(), sessions, window }
 }
 
 fn focus(out: Sender<Option<Foreground>>) {
-    let mut seen = None;
+    let mut seen = (None, Vec::new());
     let mut panel_procs: Option<(Vec<u32>, Instant, procs::LibProc)> = None;
     let mut keyboard = PanelFocus::default();
     loop {
         let (normal, panels) = front::front_windows();
         let at = now();
         let key_at = since_key().map(|s| at - s);
-        let front = if panels.is_empty() {
+        let now_seen = if panels.is_empty() {
             panel_procs = None;
-            keyboard.front(normal, &[], at, key_at, |_| false)
+            (keyboard.front(normal, &[], at, key_at, |_| false), Vec::new())
         } else {
             // One scan for the panels on screen, taken again when they change or it's old enough to miss a new shell.
             let pids: Vec<u32> = panels.iter().map(|&(pid, _)| pid).collect();
@@ -69,16 +69,21 @@ fn focus(out: Sender<Option<Foreground>>) {
                 panel_procs = None;
             }
             let (_, _, snap) = panel_procs.get_or_insert_with(|| (pids, Instant::now(), procs::LibProc::scan()));
-            keyboard.front(normal, &panels, at, key_at, |pid| {
+            let front = keyboard.front(normal, &panels, at, key_at, |pid| {
                 let wclass = procs::exe(pid).and_then(|e| front::bundle_id(&e)).unwrap_or_default();
                 // Only while it takes the keys: a panel left open isn't what's being used once typing goes elsewhere.
                 terminal_window(snap, pid, &wclass) == Terminal::Yes
                     && snap.tree().descendants(pid).into_iter().any(|(c, _)| snap.tty(c).is_some_and(|t| snap.typed_into(t)))
-            })
+            });
+            let sessions = match front.filter(|_| front != normal) {
+                Some((pid, _)) => ttys::typed_session(snap, pid).unwrap_or_else(|| if front == seen.0 { seen.1.clone() } else { vec![pid] }),
+                None => Vec::new(),
+            };
+            (front, sessions)
         };
-        if front != seen {
-            seen = front;
-            if out.send(front.map(foreground)).is_err() {
+        if now_seen != seen {
+            seen = now_seen;
+            if out.send(seen.0.map(|front| foreground(front, seen.1.clone()))).is_err() {
                 return;
             }
         }

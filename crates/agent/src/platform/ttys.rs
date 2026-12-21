@@ -57,6 +57,16 @@ pub fn sessions<P: Procs>(p: &P, owner: u32) -> (Vec<(u64, Vec<u32>)>, bool) {
     (out, true)
 }
 
+/// The session that took the last keystroke, when only one did: what a panel shows (macOS). The app's own windows are
+/// behind another app's then, so the keys went to the panel, even when they last went to this session with one of those
+/// windows behind it and that window learned it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn typed_session<P: Procs>(p: &P, owner: u32) -> Option<Vec<u32>> {
+    let mut typed = sessions(p, owner).0.into_iter().filter(|&(tty, _)| p.typed_into(tty));
+    let (_, tops) = typed.next()?;
+    typed.next().is_none().then_some(tops)
+}
+
 /// The sessions under `owner`, and the device of every process in one.
 fn devices<P: Procs>(p: &P, owner: u32) -> (Vec<(u64, Vec<u32>)>, HashMap<u32, u64>) {
     // A terminal started from a text console (Hyprland or sway run from a login) keeps that console, and so do its own
@@ -190,6 +200,9 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let fg = current.clone().map(|fg| {
+            if !fg.sessions.is_empty() {
+                return fg;
+            }
             polls += 1;
             let old = seen.take().filter(|l| l.terminal != Terminal::No && polls % RESCAN != 0);
             let look = match old {
@@ -414,8 +427,8 @@ mod tests {
     // Keys went to the shell on T1.
     static TYPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    // An app nobody listed, running a shell with a tmux client in it.
-    struct Unlisted(Fake);
+    // An app nobody listed, running a shell with a tmux client in it, and whether a device took the last key.
+    struct Unlisted(Fake, fn(u64) -> bool);
 
     impl Procs for Unlisted {
         const TITLE_HINTS: bool = false;
@@ -441,15 +454,33 @@ mod tests {
         fn tty(&self, pid: u32) -> Option<u64> {
             self.0.tty(pid)
         }
-        fn typed_into(&self, _tty: u64) -> bool {
-            TYPED.load(std::sync::atomic::Ordering::Relaxed)
+        fn typed_into(&self, tty: u64) -> bool {
+            self.1(tty)
         }
+    }
+
+    #[test]
+    fn a_panel_shows_the_session_that_took_the_last_key() {
+        assert_eq!(typed_session(&Unlisted(two_windows(), |t| t == T2), OWNER), Some(vec![30]));
+        assert_eq!(typed_session(&Unlisted(two_windows(), |_| true), OWNER), None, "another program read its terminal too");
+        assert_eq!(typed_session(&Unlisted(two_windows(), |_| false), OWNER), None);
+        let in_tmux = |t| t == T1 || t == T3;
+        assert_eq!(typed_session(&Unlisted(tmux_windows(), in_tmux), OWNER), Some(vec![51]), "a tmux pane in the panel");
+    }
+
+    #[test]
+    fn a_window_that_comes_with_its_session_keeps_it() {
+        let (out, reports) = channel();
+        let tx = spawn(out, Hooks { scan: two_windows, atime: |_| None, typed: |_| true });
+        let fg = Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: vec![30], window: W2 };
+        tx.send(Some(fg.clone())).unwrap();
+        assert_eq!(reports.recv_timeout(Duration::from_secs(5)).unwrap(), Some(fg));
     }
 
     #[test]
     fn an_unlisted_terminal_shows_its_pane_once_someone_types_in_it() {
         let (out, reports) = channel();
-        let tx = spawn(out, Hooks { scan: || Unlisted(one_tmux_pane()), atime: |_| None, typed: |_| false });
+        let tx = spawn(out, Hooks { scan: || Unlisted(one_tmux_pane(), |_| TYPED.load(std::sync::atomic::Ordering::Relaxed)), atime: |_| None, typed: |_| false });
         let fg = Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: W1 };
         tx.send(Some(fg.clone())).unwrap();
         assert_eq!(reports.recv_timeout(Duration::from_secs(5)).unwrap(), Some(fg), "the last key went to another app");

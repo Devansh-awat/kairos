@@ -370,13 +370,21 @@ pub trait Procs {
     fn tty(&self, _pid: u32) -> Option<u64> {
         None
     }
-    /// The link of a session `kairos ssh` or `kairos mosh` started, from the process's environment (see `remote`).
-    fn link(&self, _pid: u32) -> Option<String> {
+    /// The local port of the process's TCP connection, where the system can tell.
+    fn local_port(&self, _pid: u32) -> Option<u16> {
         None
     }
-    /// What the remote session `link` shows, asking its machine.
-    fn remote(&self, _link: &str) -> Option<crate::remote::Shown> {
-        None
+    /// The session on a machine in remotes.json that the process (ssh or mosh-client) shows.
+    fn session(&self, pid: u32) -> Option<crate::remote::Session> {
+        let name = self.name(pid);
+        if name != "ssh" && name != "mosh-client" {
+            return None;
+        }
+        crate::remote::session(&name, &self.cmdline(pid), self.local_port(pid))
+    }
+    /// What the session shows, as its machine last answered.
+    fn remote(&self, s: &crate::remote::Session) -> Option<crate::remote::Shown> {
+        crate::remote::shown(s)
     }
     /// Whether the last keystroke went to the terminal device, where the system can tell.
     #[cfg(unix)]
@@ -648,10 +656,10 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
         return (Class::AgentTerminal, project);
     }
-    // ssh or mosh-client from `kairos ssh`/`kairos mosh` shows another machine's session: classed by what it runs there,
-    // and Other while the machine doesn't answer, never by the local folder ssh was started in.
-    if let Some(link) = desc.iter().find_map(|&(c, _)| p.link(c)) {
-        return match p.remote(&link) {
+    // ssh or mosh-client connected to a machine in remotes.json shows a session there: classed by what it runs there, and
+    // Other while the machine hasn't answered, never by the local folder ssh was started in.
+    if let Some(s) = desc.iter().find_map(|&(c, _)| p.session(c)) {
+        return match p.remote(&s) {
             Some(shown) => classify_terminal(&shown, crate::remote::ROOT, false, "", g),
             None => (Class::Other, None),
         };

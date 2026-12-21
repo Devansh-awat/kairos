@@ -72,12 +72,8 @@ impl Procs for LibProc {
         procargs(pid).map(|b| parse_procargs(&b)).unwrap_or_default()
     }
 
-    fn link(&self, pid: u32) -> Option<String> {
-        crate::remote::link_in_env(procargs_env(&procargs(pid)?))
-    }
-
-    fn remote(&self, link: &str) -> Option<crate::remote::Shown> {
-        crate::remote::shown(link)
+    fn local_port(&self, pid: u32) -> Option<u16> {
+        crate::ports::connected_port(pid)
     }
 
     // Only the user's own processes say: Terminal's `login` is root's, the shell under it is the first that does.
@@ -185,21 +181,16 @@ fn procargs(pid: u32) -> Option<Vec<u8>> {
 // KERN_PROCARGS2 is argc (a native int), the exec path, NUL padding, then argc NUL-terminated
 // arguments followed by the environment.
 fn parse_procargs(buf: &[u8]) -> Vec<String> {
-    let Some((argc, strings)) = procargs_strings(buf) else { return Vec::new() };
-    strings.take(argc).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
-}
-
-fn procargs_env(buf: &[u8]) -> Vec<&[u8]> {
-    let Some((argc, strings)) = procargs_strings(buf) else { return Vec::new() };
-    strings.skip(argc).take_while(|e| !e.is_empty()).collect()
-}
-
-fn procargs_strings(buf: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]>)> {
-    let (argc, rest) = buf.split_first_chunk::<4>()?;
+    let Some((argc, rest)) = buf.split_first_chunk::<4>() else { return Vec::new() };
     let argc = usize::try_from(i32::from_ne_bytes(*argc)).unwrap_or(0);
-    let rest = &rest[rest.iter().position(|&b| b == 0)?..];
-    let start = rest.iter().position(|&b| b != 0)?;
-    Some((argc, rest[start..].split(|&b| b == 0)))
+    let Some(path_end) = rest.iter().position(|&b| b == 0) else { return Vec::new() };
+    let rest = &rest[path_end..];
+    let Some(start) = rest.iter().position(|&b| b != 0) else { return Vec::new() };
+    rest[start..]
+        .split(|&b| b == 0)
+        .take(argc)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -222,7 +213,6 @@ mod tests {
         let argv = ["node", "/x/claude-code/cli.js", "--resume", "HOME=/u", "TERM=x"];
         let b = procargs_buf(3, "/usr/local/bin/node", 5, &argv);
         assert_eq!(parse_procargs(&b), ["node", "/x/claude-code/cli.js", "--resume"]);
-        assert_eq!(procargs_env(&b), [b"HOME=/u".as_slice(), b"TERM=x"]);
         let b = procargs_buf(1, "/bin/zsh", 1, &["-zsh", "PATH=/bin"]);
         assert_eq!(parse_procargs(&b), ["-zsh"]);
         let b = procargs_buf(2, "/bin/echo", 3, &["echo", ""]);

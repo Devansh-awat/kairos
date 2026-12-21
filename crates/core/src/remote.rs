@@ -1,6 +1,6 @@
 //! Machines the person works on over ssh or mosh, from a terminal here. Kairos can't see the processes there, so while a
-//! terminal window shows such a session it asks the machine over ssh which programs the session runs (see the agent's
-//! `remote`), and it reads the agents' logs from a copy it keeps here, the way WSL homes are read through `\\wsl$`.
+//! terminal window's ssh or mosh is connected to one it asks the machine over ssh which programs that login runs (see the
+//! agent's `remote`), and it reads the agents' logs from a copy it keeps here, the way WSL homes are read through `\\wsl$`.
 //! Everything else (the window in front, presence) is this device's own.
 //!
 //! Each machine is a line of `remotes.json` in the data folder:
@@ -9,9 +9,6 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-/// The variable `kairos ssh` and `kairos mosh` give a session, which names it on both machines.
-pub const LINK: &str = "KAIROS_LINK";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Remote {
@@ -50,18 +47,6 @@ impl Remote {
     }
 }
 
-/// A new session's link: random, so nobody can guess another's.
-pub fn new_link() -> String {
-    let mut b = [0u8; 12];
-    getrandom::fill(&mut b).expect("random bytes");
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// A link as `new_link` makes them, so a value read off a process can go into a command safely.
-pub fn is_link(s: &str) -> bool {
-    s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,15 +58,6 @@ mod tests {
         assert_eq!(r.local("/home/ada"), Some(PathBuf::from("/m/box")));
         assert_eq!(r.local("/home/adam/x"), None, "whole names only");
         assert_eq!(r.local("/srv/x"), None);
-    }
-
-    #[test]
-    fn links_are_24_lowercase_hex() {
-        let l = new_link();
-        assert!(is_link(&l), "{l}");
-        assert_ne!(l, new_link());
-        assert!(!is_link("abc; rm -rf ~"));
-        assert!(!is_link(&l.to_uppercase()));
     }
 
     #[test]

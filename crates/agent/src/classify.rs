@@ -674,7 +674,7 @@ pub fn godot_holds<P: Procs>(p: &P, dir: &Path) -> bool {
             return true;
         }
         let run = godot_run(p, pid, &args);
-        !run.manager && run.file.or(run.path).or(run.cwd).is_some_and(|d| same(&d))
+        !run.manager && [run.file, run.path, run.cwd].iter().flatten().any(|d| same(d))
     })
 }
 
@@ -683,10 +683,11 @@ fn godot_editor_dir<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<PathBuf> {
     if run.manager {
         return None;
     }
+    // Godot moves into the project folder it's given, so a relative --path no longer resolves from its folder.
     let dir = if let Some(d) = run.file {
         d
     } else if run.editor {
-        run.path.or(run.cwd)?
+        run.path.filter(|d| d.join("project.godot").is_file()).or(run.cwd)?
     } else {
         return None;
     };
@@ -716,7 +717,8 @@ pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &
         return Classified { class: Class::Other, project: None, app, testing: None, godot_project: None };
     }
     let testing = if class == Class::Testing { g.tested.get() } else { None };
-    let godot_project = (class == Class::Editor && is_godot(&app, wclass)).then(|| godot_editor_dir(p, pid, &g)).flatten();
+    // By program name only: `godot_holds` finds Godot by name, so a Godot it can't find must not get the addon.
+    let godot_project = (class == Class::Editor && is_godot(&app, "")).then(|| godot_editor_dir(p, pid, &g)).flatten();
     Classified { class, project, app, testing, godot_project }
 }
 
@@ -1521,6 +1523,13 @@ mod tests {
 
         let manager = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "--project-manager"]);
         assert!(!holds(&manager, &game));
+        // Godot has moved into the project, so `--path game` from its folder would read game/game.
+        let relative = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "--path", "game", "--editor"]);
+        assert!(holds(&relative, &game));
+        assert_eq!(super::classify_with(&relative, 1, "", "", &Exclusions::default()).godot_project, Some(game.clone()));
+        // Found by window class only: `godot_holds` couldn't see it close, so it gets no addon.
+        let renamed = Fake::new(&[(1, 0, "myeditor")]).args(1, &["myeditor", "--path", g, "--editor"]);
+        assert_eq!(super::classify_with(&renamed, 1, "Godot", "", &Exclusions::default()).godot_project, None);
         let unreadable = Fake::new(&[(1, 0, "godot")]);
         assert!(holds(&unreadable, &game) && holds(&unreadable, &other));
         let no_godot = Fake::new(&[(2, 0, "code")]).args(2, &["code", g]);

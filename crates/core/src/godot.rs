@@ -130,12 +130,16 @@ pub fn remove_all(data: &Path, busy: impl Fn(&Path) -> bool) -> Removed {
         .filter(|e| {
             if busy(&e.project) {
                 held = true;
-            } else if !remove_one(e) {
-                failed = true;
-            } else {
-                return false;
+                return true;
             }
-            true
+            match remove_one(e) {
+                Some(true) => false,
+                Some(false) => {
+                    failed = true;
+                    true
+                }
+                None => true,
+            }
         })
         .collect();
     if left.is_empty() {
@@ -188,7 +192,12 @@ pub fn ensure_addon(data: &Path, project_dir: &Path) -> Result<Outcome> {
         fs::create_dir_all(&addons_dir).with_context(|| format!("creating {}", addons_dir.display()))?;
     }
     let stage = addons_dir.join(STAGE);
-    let _ = fs::remove_dir_all(&stage);
+    if fs::symlink_metadata(&stage).is_ok() {
+        if !only_addon_files(&stage) {
+            anyhow::bail!("{} holds files that aren't the addon's", stage.display());
+        }
+        let _ = fs::remove_dir_all(&stage);
+    }
     let staged = (|| -> Result<()> {
         fs::create_dir_all(&stage).with_context(|| format!("creating {}", stage.display()))?;
         for (name, content) in FILES {
@@ -230,9 +239,10 @@ pub fn ensure_addon(data: &Path, project_dir: &Path) -> Result<Outcome> {
     Ok(Outcome::Added)
 }
 
-pub fn remove_one(entry: &Added) -> bool {
+/// A project that's gone, or on a drive that isn't there right now, stays recorded but doesn't count as failed.
+pub fn remove_one(entry: &Added) -> Option<bool> {
     if !entry.project.is_dir() {
-        return true;
+        return None;
     }
     let project_godot = entry.project.join("project.godot");
     // With the plugin still on in project.godot, a missing addon folder would greet the person with an error in Godot.
@@ -245,17 +255,27 @@ pub fn remove_one(entry: &Added) -> bool {
         Err(e) => e.kind() == ErrorKind::NotFound,
     };
     if !unlisted {
-        return false;
+        return Some(false);
     }
     let addons_dir = entry.project.join("addons");
     let addon_dir = addons_dir.join(ADDON_DIR);
-    if fs::symlink_metadata(&addon_dir).is_ok() && fs::remove_dir_all(&addon_dir).is_err() {
-        return false;
+    let gone = match fs::symlink_metadata(&addon_dir) {
+        Ok(_) => fs::remove_dir_all(&addon_dir).is_ok(),
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    };
+    if !gone {
+        return Some(false);
     }
     if entry.created_addons_dir {
         let _ = fs::remove_dir(&addons_dir);
     }
-    true
+    Some(true)
+}
+
+fn only_addon_files(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().all(|e| e.file_type().is_ok_and(|t| t.is_file()) && FILES.iter().any(|(n, _)| e.file_name() == *n))
+    })
 }
 
 /// Godot Super-Wakatime's script needs Godot 4.3 or newer (it uses `is not`). `config/features` names the Godot version
@@ -945,6 +965,36 @@ line 3\"
         assert_eq!(ensure_addon(&data, &proj).unwrap(), Outcome::Added);
         assert!(!proj.join("addons").join(STAGE).exists());
         assert!(proj.join("addons").join(ADDON_DIR).join("plugin.cfg").is_file());
+
+        // A folder by that name holding anything else isn't Kairos's to delete.
+        let other = t.0.join("other");
+        fs::create_dir_all(other.join("addons").join(STAGE)).unwrap();
+        fs::write(other.join("addons").join(STAGE).join("notes.txt"), "mine").unwrap();
+        fs::write(other.join("project.godot"), BASE_PROJECT).unwrap();
+        assert!(ensure_addon(&data, &other).is_err());
+        assert_eq!(fs::read_to_string(other.join("addons").join(STAGE).join("notes.txt")).unwrap(), "mine");
+        assert!(!other.join("addons").join(ADDON_DIR).exists());
+        assert_eq!(fs::read_to_string(other.join("project.godot")).unwrap(), BASE_PROJECT);
+    }
+
+    #[test]
+    fn a_project_out_of_reach_stays_recorded_for_later() {
+        let t = Temp::new("away");
+        let data = t.0.join("data");
+        let proj = t.0.join("usb").join("game");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("project.godot"), BASE_PROJECT).unwrap();
+        assert_eq!(ensure_addon(&data, &proj).unwrap(), Outcome::Added);
+
+        fs::rename(t.0.join("usb"), t.0.join("unplugged")).unwrap();
+        assert_eq!(remove_all(&data, |_| false), Removed::All);
+        assert_eq!(load(&data).len(), 1);
+
+        fs::rename(t.0.join("unplugged"), t.0.join("usb")).unwrap();
+        assert_eq!(remove_all(&data, |_| false), Removed::All);
+        assert!(load(&data).is_empty());
+        assert!(!proj.join("addons").exists());
+        assert_eq!(fs::read_to_string(proj.join("project.godot")).unwrap(), BASE_PROJECT);
     }
 
     #[test]

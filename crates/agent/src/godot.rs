@@ -47,12 +47,12 @@ impl Handle {
 type Check = Box<dyn Fn(&Path) -> bool + Send>;
 
 pub fn spawn(data: PathBuf) -> Handle {
-    spawn_with(data, Box::new(godot::ready), Box::new(crate::platform::godot_holds))
+    spawn_with(data, Box::new(godot::ready), Box::new(crate::platform::godot_holds), TICK)
 }
 
-fn spawn_with(data: PathBuf, ready_check: Check, busy: Check) -> Handle {
+fn spawn_with(data: PathBuf, ready_check: Check, busy: Check, every: Duration) -> Handle {
     let (tx, rx) = mpsc::channel();
-    let _ = thread::Builder::new().name("godot-addon".into()).spawn(move || run(data, rx, ready_check, busy));
+    let _ = thread::Builder::new().name("godot-addon".into()).spawn(move || run(data, rx, ready_check, busy, every));
     Handle { tx }
 }
 
@@ -109,7 +109,7 @@ impl Worker {
         for dir in std::mem::take(&mut self.waiting) {
             if (self.busy)(&dir) {
                 self.waiting.push(dir);
-            } else {
+            } else if (self.ready_check)(&self.data) {
                 self.add(dir);
             }
         }
@@ -141,11 +141,14 @@ impl Worker {
     }
 
     fn remove(&mut self) {
+        let before = godot::load(&self.data).len();
         let busy = &self.busy;
         match godot::remove_all(&self.data, |p| busy(p)) {
             Removed::All => {
                 self.removing = false;
-                diag!("kairosd: removed Godot Super-Wakatime from projects Kairos added it to (setting turned off)");
+                if godot::load(&self.data).len() < before {
+                    diag!("kairosd: removed Godot Super-Wakatime from projects Kairos added it to (setting turned off)");
+                }
             }
             Removed::Busy => self.removing = true,
             Removed::Failed => {
@@ -176,13 +179,13 @@ impl Worker {
     }
 }
 
-fn run(data: PathBuf, rx: Receiver<Cmd>, ready_check: Check, busy: Check) {
+fn run(data: PathBuf, rx: Receiver<Cmd>, ready_check: Check, busy: Check, every: Duration) {
     let mut worker = Worker::new(data, ready_check, busy);
     worker.tick();
     let mut last_tick = Instant::now();
     loop {
         let cmd = if worker.pending() {
-            match rx.recv_timeout(TICK.saturating_sub(last_tick.elapsed())) {
+            match rx.recv_timeout(every.saturating_sub(last_tick.elapsed())) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -205,7 +208,7 @@ fn run(data: PathBuf, rx: Receiver<Cmd>, ready_check: Check, busy: Check) {
             None => {}
         }
         // Godot in front sends a sighting every few seconds, so the look can't wait for a quiet channel.
-        if worker.pending() && last_tick.elapsed() >= TICK {
+        if worker.pending() && last_tick.elapsed() >= every {
             worker.tick();
             last_tick = Instant::now();
         }
@@ -253,7 +256,7 @@ mod tests {
         fs::create_dir_all(manual.join("addons").join(godot::ADDON_DIR)).unwrap();
         fs::write(manual.join("addons").join(godot::ADDON_DIR).join("plugin.cfg"), "mine").unwrap();
 
-        let h = spawn_with(data.clone(), Box::new(|_| true), Box::new(|_| false));
+        let h = spawn_with(data.clone(), Box::new(|_| true), Box::new(|_| false), TICK);
         assert!(godot::enabled(&data), "default is on");
 
         h.saw(managed.clone());
@@ -292,7 +295,7 @@ mod tests {
         fs::write(game.join("project.godot"), PROJECT).unwrap();
         let open = Arc::new(AtomicBool::new(true));
         let held = open.clone();
-        let h = spawn_with(data.clone(), Box::new(|_| true), Box::new(move |_| held.load(Ordering::SeqCst)));
+        let h = spawn_with(data.clone(), Box::new(|_| true), Box::new(move |_| held.load(Ordering::SeqCst)), TICK);
 
         h.saw(game.clone());
         h.flush();
@@ -316,5 +319,75 @@ mod tests {
         assert!(!game.join("addons").exists());
         assert_eq!(fs::read_to_string(game.join("project.godot")).unwrap(), PROJECT);
         assert!(godot::load(&data).is_empty());
+    }
+
+    #[test]
+    fn the_timer_looks_again_while_sightings_keep_coming_and_when_none_do() {
+        let t = Temp::new("timer");
+        let data = t.0.join("data");
+        let (busy_game, quiet_game) = (t.0.join("busy"), t.0.join("quiet"));
+        for dir in [&busy_game, &quiet_game] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("project.godot"), PROJECT).unwrap();
+        }
+        let open = Arc::new(AtomicBool::new(true));
+        let held = open.clone();
+        let h = spawn_with(data.clone(), Box::new(|_| true), Box::new(move |_| held.load(Ordering::SeqCst)), Duration::from_millis(50));
+        let added = |dir: &Path| dir.join("addons").join(godot::ADDON_DIR).is_dir();
+        let until = |done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() && start.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            done()
+        };
+
+        // Godot in front sends a sighting every few seconds; the look still happens on time.
+        for _ in 0..20 {
+            h.saw(busy_game.clone());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!added(&busy_game));
+        open.store(false, Ordering::SeqCst);
+        let start = Instant::now();
+        while !added(&busy_game) && start.elapsed() < Duration::from_secs(5) {
+            h.saw(busy_game.clone());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(added(&busy_game));
+
+        // Nothing comes in after one sighting.
+        open.store(true, Ordering::SeqCst);
+        h.saw(quiet_game.clone());
+        thread::sleep(Duration::from_millis(120));
+        assert!(!added(&quiet_game));
+        open.store(false, Ordering::SeqCst);
+        assert!(until(&|| added(&quiet_game)));
+    }
+
+    #[test]
+    fn readiness_counts_when_godot_lets_go_not_when_it_was_seen() {
+        let t = Temp::new("ready-late");
+        let data = t.0.join("data");
+        let game = t.0.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("project.godot"), PROJECT).unwrap();
+        let ready = Arc::new(AtomicBool::new(true));
+        let open = Arc::new(AtomicBool::new(true));
+        let (r, o) = (ready.clone(), open.clone());
+        let h = spawn_with(data.clone(), Box::new(move |_| r.load(Ordering::SeqCst)), Box::new(move |_| o.load(Ordering::SeqCst)), TICK);
+
+        h.saw(game.clone());
+        h.flush();
+        // `kairos wakatime off` while Godot is open: the addon would ask for a key, so it doesn't go in.
+        ready.store(false, Ordering::SeqCst);
+        open.store(false, Ordering::SeqCst);
+        h.flush();
+        assert!(!game.join("addons").exists());
+
+        ready.store(true, Ordering::SeqCst);
+        h.saw(game.clone());
+        h.flush();
+        assert!(game.join("addons").join(godot::ADDON_DIR).is_dir());
     }
 }

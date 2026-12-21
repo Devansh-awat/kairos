@@ -14,8 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kairos_core::remote::{self, Remote};
-use kairos_core::sources::wsl::Wsl;
-use kairos_core::sources::{antigravity, claude, codex, Source};
+use kairos_core::sources::wsl::{Copied, Wsl};
+use kairos_core::sources::{antigravity, claude, codex, opencode, Source};
 
 use crate::classify::{normalize, Procs, Tree};
 
@@ -271,6 +271,10 @@ fn ask(r: &Remote, select: Select) -> Option<String> {
     run(r, PROBE.as_bytes(), &[&select.arg()], TIMEOUT).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+fn file_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
 /// ssh, with no console window on Windows.
 fn ssh() -> Command {
     #[allow(unused_mut)]
@@ -346,7 +350,80 @@ while IFS='	' read -r t a b f; do
   printf '%s\t%s\t%s\t%s\n' "$t" "$a" "$b" "$f"
   if [ "$t" = D ]; then tail -c +$((a + 1)) "$f" | head -c "$b"; fi
 done
+C=$1
+for f in $DBS; do
+  [ -f "$f" ] || continue
+  s=$(stat -c %s "$f") m=$(stat -c %Y "$f")
+  h=$(printf '%s\n' "$B" | awk -F'\t' -v f="$f" '$1 == f {print $2}')
+  [ -n "$h" ] && [ "${h%% *}" = "$s" ] && [ "$m" -lt "$C" ] && continue
+  i=0
+  while [ $((i * 1048576)) -lt "$s" ]; do
+    c=$(dd if="$f" bs=1048576 skip=$i count=1 2>/dev/null | cksum | cut -d' ' -f1)
+    if [ "$c" != "$(printf '%s\n' "$h" | awk -v i=$((i + 2)) '{print $i}')" ]; then
+      o=$((i * 1048576)) k=$((s - i * 1048576))
+      [ "$k" -gt 1048576 ] && k=1048576
+      printf 'W\t%s\t%s\t%s\n' "$o" "$k" "$f"
+      { dd if="$f" bs=1048576 skip=$i count=1 2>/dev/null; head -c "$k" /dev/zero; } | head -c "$k"
+    fi
+    i=$((i + 1))
+  done
+  printf 'Z\t%s\t0\t%s\n' "$s" "$f"
+done
 "#;
+
+// SQLite databases (OpenCode's and Kilo's) are written in place, not added to, so they come over in blocks of this size:
+// with B holding the size and each block's cksum of the copy's, the machine sends "W<tab>at<tab>count<tab>path" and the
+// blocks that differ, then "Z<tab>size<tab>0<tab>path". It looks only at a database or log that changed since $1.
+const BLOCK: usize = 1 << 20;
+const DBS: [&str; 4] = [
+    ".local/share/opencode/opencode.db",
+    ".local/share/opencode/opencode.db-wal",
+    ".local/share/kilo/kilo.db",
+    ".local/share/kilo/kilo.db-wal",
+];
+
+/// POSIX cksum: what `cksum` prints first.
+fn cksum(data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|i| (0..8).fold((i as u32) << 24, |c, _| if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 }))
+    });
+    let step = |c: u32, b: u8| (c << 8) ^ table[((c >> 24) as u8 ^ b) as usize];
+    let mut crc = data.iter().fold(0, |c, &b| step(c, b));
+    let mut len = data.len();
+    while len > 0 {
+        crc = step(crc, len as u8);
+        len >>= 8;
+    }
+    !crc
+}
+
+type Sums = Vec<(PathBuf, u64, std::time::SystemTime, String)>;
+static SUMS: Mutex<Sums> = Mutex::new(Vec::new());
+
+/// "path<tab>size cksum cksum..." for each database in the copy, worked out again only when the copy changed it.
+fn block_sums(root: &std::path::Path) -> String {
+    let mut out = String::new();
+    let Ok(mut sums) = SUMS.lock() else { return out };
+    for rel in DBS {
+        let path = root.join(rel);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let (len, at) = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+        let known = sums.iter().find(|(p, l, t, _)| *p == path && *l == len && *t == at).map(|s| s.3.clone());
+        let line = match known {
+            Some(line) => line,
+            None => {
+                let Ok(bytes) = std::fs::read(&path) else { continue };
+                let line = std::iter::once(len.to_string()).chain(bytes.chunks(BLOCK).map(|b| cksum(b).to_string())).collect::<Vec<_>>().join(" ");
+                sums.retain(|(p, ..)| *p != path);
+                sums.push((path, len, at, line.clone()));
+                line
+            }
+        };
+        out.push_str(&format!("{rel}\t{line}\n"));
+    }
+    out
+}
 
 /// Brings the copy of the machine's agent logs and repo configs at `r.mount` up to date, and says whether it could.
 /// A copy, not a network mount: a mount that stops answering hangs whatever reads it, and macOS puts up a dialog.
@@ -356,15 +433,7 @@ fn sync(r: &Remote) -> bool {
     let since = std::fs::metadata(&stamp).and_then(|m| m.modified()).unwrap_or_else(|_| std::time::SystemTime::now());
     let since = since.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     prune(&r.mount, &r.mount);
-    let mut have = Vec::new();
-    list(&r.mount, &r.mount, &mut have);
-    // In the script itself: some shells read stdin ahead, so nothing may follow the script there.
-    let mut input = b"K=$(cat <<'KAIROS_LIST'\n".to_vec();
-    for (rel, size) in &have {
-        input.extend_from_slice(format!("{size}\t{rel}\n").as_bytes());
-    }
-    input.extend_from_slice(b"KAIROS_LIST\n)\n");
-    input.extend_from_slice(SYNC.as_bytes());
+    let input = sync_script(&r.mount);
     let Some(out) = run(r, &input, &[&since.to_string()], SYNC_TIMEOUT) else { return false };
     let started = std::time::SystemTime::now();
     if apply(&r.mount, &out).is_err() {
@@ -374,6 +443,21 @@ fn sync(r: &Remote) -> bool {
     true
 }
 
+/// `SYNC` after what the copy at `root` has. In the script itself: some shells read stdin ahead, so nothing may follow
+/// the script there.
+fn sync_script(root: &std::path::Path) -> Vec<u8> {
+    let mut have = Vec::new();
+    list(root, root, &mut have);
+    let mut input = b"K=$(cat <<'KAIROS_LIST'\n".to_vec();
+    for (rel, size) in &have {
+        input.extend_from_slice(format!("{size}\t{rel}\n").as_bytes());
+    }
+    input.extend_from_slice(b"KAIROS_LIST\n)\n");
+    input.extend_from_slice(format!("DBS='{}'\nB=$(cat <<'KAIROS_SUMS'\n{}KAIROS_SUMS\n)\n", DBS.join(" "), block_sums(root)).as_bytes());
+    input.extend_from_slice(SYNC.as_bytes());
+    input
+}
+
 const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_EVERY: Duration = Duration::from_secs(3);
 
@@ -381,8 +465,9 @@ const SYNC_EVERY: Duration = Duration::from_secs(3);
 // lists only logs written in the last two days, and one written again comes whole and is read on from where it was.
 const KEEP: Duration = Duration::from_secs(3 * 86400);
 
+/// Files the machine sends whole or in blocks whenever they change, kept however old.
 fn is_config(path: &std::path::Path) -> bool {
-    path.ends_with(".git/config")
+    path.ends_with(".git/config") || DBS.iter().any(|d| path.ends_with(d))
 }
 
 fn older_than_keep(t: std::io::Result<std::time::SystemTime>) -> bool {
@@ -478,6 +563,15 @@ fn apply(root: &std::path::Path, mut out: &[u8]) -> std::io::Result<()> {
                 file.seek(SeekFrom::Start(from))?;
                 file.write_all(bytes)?;
             }
+            ["W", at, count, _] => {
+                let (at, count): (u64, usize) = (at.parse().map_err(|_| bad())?, count.parse().map_err(|_| bad())?);
+                let bytes = out.get(..count).ok_or_else(bad)?;
+                out = &out[count..];
+                let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path)?;
+                file.seek(SeekFrom::Start(at))?;
+                file.write_all(bytes)?;
+            }
+            ["Z", size, _, _] => std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path)?.set_len(size.parse().map_err(|_| bad())?)?,
             _ => return Err(bad()),
         }
     }
@@ -501,6 +595,13 @@ pub fn readers() -> Vec<Box<dyn Source>> {
         let gemini = at(&[".gemini"]);
         let agy = ["antigravity", "antigravity-cli", "antigravity-ide"].iter().map(|d| gemini.join(d)).collect();
         out.push(Box::new(Wsl::remote(&r, gemini, Box::new(antigravity::Antigravity::new(agy)))));
+        // The copy is written while it's read, so the databases are read from a copy of it made once it sits still.
+        let read = r.mount.with_file_name(format!("{}.read", r.name));
+        let db = |rel: &str, inner: Box<dyn Source>| -> Box<dyn Source> {
+            Box::new(Wsl::remote(&r, r.mount.join(".local/share"), Box::new(Copied::new(r.mount.join(rel), read.join(file_name(rel)), inner))))
+        };
+        out.push(db(DBS[0], Box::new(opencode::OpenCode::new(read.join("opencode.db")))));
+        out.push(db(DBS[2], Box::new(opencode::OpenCode::named("kilo_cli", "kilo", read.join("kilo.db")))));
     }
     out
 }
@@ -555,12 +656,7 @@ mod tests {
         let agy = ".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl";
         std::fs::create_dir_all(home.join(agy).parent().unwrap()).unwrap();
         let sync = |since: u64| {
-            let mut have = Vec::new();
-            list(&copy, &copy, &mut have);
-            let mut script = b"K=$(cat <<'KAIROS_LIST'\n".to_vec();
-            have.iter().for_each(|(rel, size)| script.extend_from_slice(format!("{size}\t{rel}\n").as_bytes()));
-            script.extend_from_slice(b"KAIROS_LIST\n)\n");
-            script.extend_from_slice(SYNC.as_bytes());
+            let script = sync_script(&copy);
             let mut sh = Command::new("sh");
             sh.args(["-s", "--", &since.to_string()]).env("HOME", &home);
             let mut child = sh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -577,6 +673,20 @@ mod tests {
         std::fs::write(home.join(agy), "{}\n").unwrap();
         sync(0);
         assert_eq!(std::fs::read(copy.join(agy)).unwrap(), b"{}\n", "Antigravity's transcripts come too");
+
+        let db = DBS[0];
+        std::fs::create_dir_all(home.join(db).parent().unwrap()).unwrap();
+        let mut bytes: Vec<u8> = (0..BLOCK * 5 / 2).map(|i| (i % 251) as u8).collect();
+        std::fs::write(home.join(db), &bytes).unwrap();
+        sync(0);
+        assert_eq!(std::fs::read(copy.join(db)).unwrap(), bytes, "a database comes whole the first time");
+        bytes[BLOCK + 7] ^= 1;
+        bytes.truncate(BLOCK * 2 + 10);
+        std::fs::write(home.join(db), &bytes).unwrap();
+        let sent = sync(0);
+        assert_eq!(std::fs::read(copy.join(db)).unwrap(), bytes, "then the blocks that changed, and its new size");
+        assert!(sent.len() < BLOCK + 1000, "one block, not the whole of it: {}", sent.len());
+        assert!(sync(later).is_empty(), "unchanged since the last copy, not looked at");
         let renamed = config.replace("o/app", "o/new");
         std::fs::write(home.join("app/.git/config"), &renamed).unwrap();
         sync(0);
@@ -613,6 +723,12 @@ mod tests {
         assert_eq!(classify_terminal_for_test(&s, ROOT).0, Class::AgentTerminal);
         let shell = Shown::parse(&oracle(), "5\t4\tbash\t/usr/bin/bash\t/srv\tbash\n").unwrap();
         assert_eq!(classify_terminal_for_test(&shell, ROOT).0, Class::Other);
+    }
+
+    #[test]
+    fn cksum_is_posix_cksum() {
+        assert_eq!(cksum(b"hello"), 3287646509);
+        assert_eq!(cksum(b""), 4294967295);
     }
 
     #[test]

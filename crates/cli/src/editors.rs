@@ -178,7 +178,7 @@ fn forget_added(data: &Path, remove: bool) -> Vec<String> {
             });
         }
         if has_godot {
-            out.push(if kairos_core::godot::remove_all(data) {
+            out.push(if kairos_core::godot::remove_all(data, |_| false) == kairos_core::godot::Removed::All {
                 "Took Hackatime's plugin out of Godot.".into()
             } else {
                 "Could not take Hackatime's plugin out of Godot. Remove it in the editor's plugin settings if you don't want it.".into()
@@ -635,7 +635,7 @@ mod tests {
         let data = t.0.join("data");
         let proj = t.0.join("game");
         fs::create_dir_all(&proj).unwrap();
-        let cfg = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\n";
+        let cfg = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\nconfig/features=PackedStringArray(\"4.5\")\n";
         fs::write(proj.join("project.godot"), cfg).unwrap();
 
         assert_eq!(kairos_core::godot::ensure_addon(&data, &proj).unwrap(), kairos_core::godot::Outcome::Added);

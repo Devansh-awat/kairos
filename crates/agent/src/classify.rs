@@ -621,44 +621,72 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     }
 }
 
-fn godot_editor_dir<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<PathBuf> {
-    let args = p.cmdline(pid);
-    if args.iter().skip(1).any(|a| matches!(a.as_str(), "--project-manager" | "-p")) {
-        return None;
-    }
-    let base = p.cwd(pid);
-    let resolve = |raw: &str| match &base {
+struct GodotRun {
+    manager: bool,
+    editor: bool,
+    path: Option<PathBuf>,
+    file: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+}
+
+fn godot_run<P: Procs>(p: &P, pid: u32, args: &[String]) -> GodotRun {
+    let cwd = p.cwd(pid);
+    let resolve = |raw: &str| match &cwd {
         Some(b) => b.join(raw),
         None => PathBuf::from(raw),
     };
-    let mut editor = false;
-    let mut path_arg = None;
-    let mut file_arg = None;
+    let mut run = GodotRun { manager: false, editor: false, path: None, file: None, cwd: None };
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--editor" | "-e" => editor = true,
+            "--project-manager" | "-p" => run.manager = true,
+            "--editor" | "-e" => run.editor = true,
             "--path" => {
                 if let Some(v) = it.next() {
-                    path_arg = Some(resolve(v));
+                    run.path = Some(resolve(v));
                 }
             }
             s if s.starts_with("--path=") => {
-                path_arg = Some(resolve(&s["--path=".len()..]));
+                run.path = Some(resolve(&s["--path=".len()..]));
             }
             s if !s.starts_with('-') => {
                 let p = resolve(s);
                 if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.godot")) {
-                    file_arg = p.parent().map(Path::to_path_buf);
+                    run.file = p.parent().map(Path::to_path_buf);
                 }
             }
             _ => {}
         }
     }
-    let dir = if let Some(d) = file_arg {
+    run.cwd = cwd;
+    run
+}
+
+/// Whether a running Godot has the project at `dir` open, its editor or a game run from it. Godot writes the settings
+/// it loaded back to project.godot, so Kairos changes that file only while none does. A Godot whose command line
+/// can't be read counts as having it open.
+pub fn godot_holds<P: Procs>(p: &P, dir: &Path) -> bool {
+    let want = dir.canonicalize().ok();
+    let same = |d: &Path| d == dir || (want.is_some() && d.canonicalize().ok() == want);
+    p.tree().pids().filter(|&pid| is_godot(&p.name(pid), "")).any(|pid| {
+        let args = p.cmdline(pid);
+        if args.is_empty() {
+            return true;
+        }
+        let run = godot_run(p, pid, &args);
+        !run.manager && run.file.or(run.path).or(run.cwd).is_some_and(|d| same(&d))
+    })
+}
+
+fn godot_editor_dir<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<PathBuf> {
+    let run = godot_run(p, pid, &p.cmdline(pid));
+    if run.manager {
+        return None;
+    }
+    let dir = if let Some(d) = run.file {
         d
-    } else if editor {
-        path_arg.or(base)?
+    } else if run.editor {
+        run.path.or(run.cwd)?
     } else {
         return None;
     };
@@ -1462,6 +1490,41 @@ mod tests {
 
         let ex = excluding(&base.join("ex"), &[monorepo.clone()]);
         assert_eq!(super::classify_with(&nested, 1, "Godot", "", &ex).godot_project, None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn godot_holds_a_project_while_its_editor_or_game_runs() {
+        let base = scratch().join(format!("kairos-classify-godot-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let game = base.join("game");
+        let other = base.join("other");
+        for dir in [&game, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("project.godot"), "config_version=5\n").unwrap();
+        }
+        let g = game.to_str().unwrap();
+        let holds = |f: &Fake, dir: &Path| super::godot_holds(f, dir);
+
+        let editor = Fake::new(&[(1, 0, "Godot_v4.5-stable_win64.exe"), (2, 0, "code")])
+            .args(1, &["Godot_v4.5-stable_win64.exe", "--path", g, "--editor"])
+            .args(2, &["code", g]);
+        assert!(holds(&editor, &game));
+        assert!(!holds(&editor, &other));
+
+        let by_file = Fake::new(&[(1, 0, "godot4")]).args(1, &["godot4", game.join("project.godot").to_str().unwrap()]);
+        assert!(holds(&by_file, &game));
+        let by_cwd = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "-e"]);
+        assert!(holds(&by_cwd, &game));
+        let running_game = Fake::new(&[(1, 0, "godot")]).args(1, &["godot", "--path", g, "--remote-debug", "tcp://127.0.0.1:6007"]);
+        assert!(holds(&running_game, &game));
+
+        let manager = Fake::new(&[(1, 0, "godot")]).cwd(1, &game).args(1, &["godot", "--project-manager"]);
+        assert!(!holds(&manager, &game));
+        let unreadable = Fake::new(&[(1, 0, "godot")]);
+        assert!(holds(&unreadable, &game) && holds(&unreadable, &other));
+        let no_godot = Fake::new(&[(2, 0, "code")]).args(2, &["code", g]);
+        assert!(!holds(&no_godot, &game));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

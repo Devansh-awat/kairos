@@ -320,7 +320,7 @@ mod tests {
         let dir = tmp("godot-poll");
         let proj = dir.join("game");
         fs::create_dir_all(&proj).unwrap();
-        let cfg = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\n";
+        let cfg = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\nconfig/features=PackedStringArray(\"4.5\")\n";
         fs::write(proj.join("project.godot"), cfg).unwrap();
         assert_eq!(kairos_core::godot::ensure_addon(&dir, &proj).unwrap(), kairos_core::godot::Outcome::Added);
 

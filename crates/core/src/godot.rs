@@ -16,6 +16,8 @@ pub const COMMIT: &str = "9d198976fdcbcd3a953ab5931b7c656b49af50b5";
 const RECORD: &str = "godot-plugins.json";
 const LOCK: &str = "godot-plugins.lock";
 const OFF_FILE: &str = "godot-addon-off";
+// Not named like a WakaTime addon, so one left by a crash is cleared on the next try instead of counting as one.
+const STAGE: &str = ".kairos-addon-tmp";
 const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
 const FILES: [(&str, &str); 8] = [
@@ -42,7 +44,17 @@ pub enum Outcome {
     AlreadyThere,
     AlreadyRecorded,
     Unparseable,
+    OldGodot,
     Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removed {
+    All,
+    /// Some are left because Godot has them open.
+    Busy,
+    /// Some could not be taken out, and stay recorded for the next start.
+    Failed,
 }
 
 /// Where Godot Super-Wakatime looks for wakatime-cli (matching `utils.gd` and `godot_super-wakatime.gd`).
@@ -107,17 +119,37 @@ pub fn forget(data: &Path) {
     let _ = fs::remove_file(data.join(RECORD));
 }
 
-pub fn remove_all(data: &Path) -> bool {
+/// Takes the addon out of each project Kairos added it to, except those `busy` says Godot has open, since Godot writes
+/// back the settings it loaded. Those, and any that fail, stay recorded for another try.
+pub fn remove_all(data: &Path, busy: impl Fn(&Path) -> bool) -> Removed {
     let _lock = lock(data).ok();
-    let entries = load(data);
-    let mut all_ok = true;
-    for entry in &entries {
-        if !remove_one(entry) {
-            all_ok = false;
-        }
+    let mut held = false;
+    let mut failed = false;
+    let left: Vec<Added> = load(data)
+        .into_iter()
+        .filter(|e| {
+            if busy(&e.project) {
+                held = true;
+            } else if !remove_one(e) {
+                failed = true;
+            } else {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if left.is_empty() {
+        let _ = fs::remove_file(data.join(RECORD));
+    } else {
+        let _ = save(data, &left);
     }
-    let _ = fs::remove_file(data.join(RECORD));
-    all_ok
+    if held {
+        Removed::Busy
+    } else if failed {
+        Removed::Failed
+    } else {
+        Removed::All
+    }
 }
 
 pub fn ensure_addon(data: &Path, project_dir: &Path) -> Result<Outcome> {
@@ -147,12 +179,15 @@ pub fn ensure_addon(data: &Path, project_dir: &Path) -> Result<Outcome> {
         Some(None) => return Ok(Outcome::AlreadyThere),
         Some(Some(u)) => u,
     };
+    if !new_enough(&text) {
+        return Ok(Outcome::OldGodot);
+    }
 
     let created_addons_dir = !addons_dir.exists();
     if created_addons_dir {
         fs::create_dir_all(&addons_dir).with_context(|| format!("creating {}", addons_dir.display()))?;
     }
-    let stage = addons_dir.join(".godot_super-wakatime.kairos-tmp");
+    let stage = addons_dir.join(STAGE);
     let _ = fs::remove_dir_all(&stage);
     let staged = (|| -> Result<()> {
         fs::create_dir_all(&stage).with_context(|| format!("creating {}", stage.display()))?;
@@ -199,30 +234,38 @@ pub fn remove_one(entry: &Added) -> bool {
     if !entry.project.is_dir() {
         return true;
     }
-    let mut ok = true;
     let project_godot = entry.project.join("project.godot");
-    match fs::read_to_string(&project_godot) {
+    // With the plugin still on in project.godot, a missing addon folder would greet the person with an error in Godot.
+    let unlisted = match fs::read_to_string(&project_godot) {
         Ok(text) => match disable_in_project_godot(&text) {
-            None => ok = false,
-            Some(None) => {}
-            Some(Some(updated)) => {
-                if write_project_godot(&project_godot, &updated).is_err() {
-                    ok = false;
-                }
-            }
+            None => false,
+            Some(None) => true,
+            Some(Some(updated)) => write_project_godot(&project_godot, &updated).is_ok(),
         },
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(_) => ok = false,
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    };
+    if !unlisted {
+        return false;
     }
     let addons_dir = entry.project.join("addons");
     let addon_dir = addons_dir.join(ADDON_DIR);
     if fs::symlink_metadata(&addon_dir).is_ok() && fs::remove_dir_all(&addon_dir).is_err() {
-        ok = false;
+        return false;
     }
     if entry.created_addons_dir {
         let _ = fs::remove_dir(&addons_dir);
     }
-    ok
+    true
+}
+
+/// Godot Super-Wakatime's script needs Godot 4.3 or newer (it uses `is not`). `config/features` names the Godot version
+/// that last saved the project.
+fn new_enough(text: &str) -> bool {
+    parse_project_godot(text).and_then(|p| p.features).is_some_and(|f| {
+        f.iter().filter_map(|v| v.split_once('.')).any(|(major, minor)| {
+            matches!((major.parse::<u32>(), minor.parse::<u32>()), (Ok(a), Ok(b)) if (a, b) >= (4, 3))
+        })
+    })
 }
 
 fn has_wakatime_addon(addons_dir: &Path) -> bool {
@@ -325,6 +368,7 @@ struct Parsed {
     trailing_nl: bool,
     lines: Vec<String>,
     editor_plugins: Option<EditorPlugins>,
+    features: Option<Vec<String>>,
 }
 
 fn parse_project_godot(text: &str) -> Option<Parsed> {
@@ -340,6 +384,7 @@ fn parse_project_godot(text: &str) -> Option<Parsed> {
     let mut section: Option<String> = None;
     let mut config_version: Option<String> = None;
     let mut editor_plugins: Option<EditorPlugins> = None;
+    let mut features = None;
 
     for (i, line) in lines.iter().enumerate() {
         if in_string || !stack.is_empty() {
@@ -399,6 +444,10 @@ fn parse_project_godot(text: &str) -> Option<Parsed> {
                 }
                 config_version = Some(strip_comment_unquoted(val).trim().to_string());
             }
+        } else if section.as_deref() == Some("application") && key == "config/features" {
+            if !in_string && stack.is_empty() {
+                features = parse_packed_string_array(strip_comment_unquoted(val).trim());
+            }
         } else if section.as_deref() == Some("editor_plugins") {
             let ep = editor_plugins.as_mut()?;
             if key == "enabled" {
@@ -422,7 +471,7 @@ fn parse_project_godot(text: &str) -> Option<Parsed> {
             ep.end = lines.len();
         }
     }
-    Some(Parsed { nl, trailing_nl, lines, editor_plugins })
+    Some(Parsed { nl, trailing_nl, lines, editor_plugins, features })
 }
 
 fn scan_value(s: &str, in_string: &mut bool, stack: &mut Vec<char>) -> Option<()> {
@@ -819,7 +868,7 @@ line 3\"
         // Restore folder and run uninstall.
         fs::create_dir_all(proj.join("addons").join(ADDON_DIR)).unwrap();
         fs::write(proj.join("addons").join(ADDON_DIR).join("plugin.cfg"), "test").unwrap();
-        assert!(remove_all(&data));
+        assert_eq!(remove_all(&data, |_| false), Removed::All);
         assert!(load(&data).is_empty());
         assert!(!proj.join("addons").exists(), "addons dir created by Kairos is removed when empty");
         assert_eq!(fs::read_to_string(proj.join("project.godot")).unwrap(), BASE_PROJECT);
@@ -852,14 +901,79 @@ line 3\"
         let p3 = t.0.join("p3");
         fs::create_dir_all(p3.join("addons/dialogic")).unwrap();
         fs::write(p3.join("addons/dialogic/plugin.cfg"), "dialogic").unwrap();
-        let p3_cfg = "config_version=5\n\n[editor_plugins]\n\nenabled=PackedStringArray(\"res://addons/dialogic/plugin.cfg\")\n";
+        let p3_cfg = "config_version=5\n\n[application]\n\nconfig/features=PackedStringArray(\"4.3\")\n\n[editor_plugins]\n\nenabled=PackedStringArray(\"res://addons/dialogic/plugin.cfg\")\n";
         fs::write(p3.join("project.godot"), p3_cfg).unwrap();
         assert_eq!(ensure_addon(&data, &p3).unwrap(), Outcome::Added);
         assert!(!load(&data)[0].created_addons_dir);
-        assert!(remove_all(&data));
+        assert_eq!(remove_all(&data, |_| false), Removed::All);
         assert!(!p3.join("addons").join(ADDON_DIR).exists());
         assert_eq!(fs::read_to_string(p3.join("addons/dialogic/plugin.cfg")).unwrap(), "dialogic");
         assert_eq!(fs::read_to_string(p3.join("project.godot")).unwrap(), p3_cfg);
+    }
+
+    #[test]
+    fn a_project_last_saved_before_godot_4_3_is_left_alone() {
+        let t = Temp::new("old");
+        let data = t.0.join("data");
+        for (name, features) in [("v42", "PackedStringArray(\"4.2\", \"Forward Plus\")"), ("none", "")] {
+            let proj = t.0.join(name);
+            fs::create_dir_all(&proj).unwrap();
+            let cfg = if features.is_empty() {
+                "config_version=5\n\n[application]\n\nconfig/name=\"Old\"\n".to_string()
+            } else {
+                format!("config_version=5\n\n[application]\n\nconfig/features={features}\n")
+            };
+            fs::write(proj.join("project.godot"), &cfg).unwrap();
+            assert_eq!(ensure_addon(&data, &proj).unwrap(), Outcome::OldGodot, "{name}");
+            assert!(!proj.join("addons").exists());
+            assert_eq!(fs::read_to_string(proj.join("project.godot")).unwrap(), cfg);
+        }
+        assert!(load(&data).is_empty());
+        assert!(new_enough(BASE_PROJECT));
+        assert!(new_enough("config_version=5\n\n[application]\n\nconfig/features=PackedStringArray(\"4.10\")\n"));
+    }
+
+    #[test]
+    fn a_stage_left_by_a_crash_is_cleared_on_the_next_try() {
+        let t = Temp::new("stage");
+        let data = t.0.join("data");
+        let proj = t.0.join("game");
+        fs::create_dir_all(proj.join("addons").join(STAGE)).unwrap();
+        fs::write(proj.join("addons").join(STAGE).join("plugin.cfg"), "half").unwrap();
+        fs::write(proj.join("project.godot"), BASE_PROJECT).unwrap();
+
+        assert_eq!(ensure_addon(&data, &proj).unwrap(), Outcome::Added);
+        assert!(!proj.join("addons").join(STAGE).exists());
+        assert!(proj.join("addons").join(ADDON_DIR).join("plugin.cfg").is_file());
+    }
+
+    #[test]
+    fn removal_waits_for_godot_and_keeps_the_addon_while_project_godot_lists_it() {
+        let t = Temp::new("remove");
+        let data = t.0.join("data");
+        let proj = t.0.join("game");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("project.godot"), BASE_PROJECT).unwrap();
+        assert_eq!(ensure_addon(&data, &proj).unwrap(), Outcome::Added);
+        let addon = proj.join("addons").join(ADDON_DIR);
+
+        assert_eq!(remove_all(&data, |_| true), Removed::Busy);
+        assert!(addon.is_dir());
+        assert!(fs::read_to_string(proj.join("project.godot")).unwrap().contains(PLUGIN_CFG));
+        assert_eq!(load(&data).len(), 1);
+
+        // A project.godot Kairos can't edit safely keeps the addon it still lists, and the record for the next start.
+        let edited = fs::read_to_string(proj.join("project.godot")).unwrap() + "\n[broken\n";
+        fs::write(proj.join("project.godot"), &edited).unwrap();
+        assert_eq!(remove_all(&data, |_| false), Removed::Failed);
+        assert!(addon.is_dir());
+        assert_eq!(load(&data).len(), 1);
+
+        fs::write(proj.join("project.godot"), edited.trim_end_matches("\n[broken\n")).unwrap();
+        assert_eq!(remove_all(&data, |_| false), Removed::All);
+        assert!(!addon.exists());
+        assert!(load(&data).is_empty());
+        assert_eq!(fs::read_to_string(proj.join("project.godot")).unwrap(), BASE_PROJECT);
     }
 
     #[test]

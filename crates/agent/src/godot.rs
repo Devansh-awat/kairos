@@ -1,14 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kairos_core::godot::{self, Outcome};
+use kairos_core::godot::{self, Outcome, Removed};
 
 use crate::diag::diag;
 
 const READY_RETRY: Duration = Duration::from_secs(30);
+/// How often to look again at a project Godot still has open.
+const TICK: Duration = Duration::from_secs(20);
+const FAILED_RETRY: Duration = Duration::from_secs(600);
 
 enum Cmd {
     Saw(PathBuf),
@@ -31,6 +34,7 @@ impl Handle {
         let _ = self.tx.send(Cmd::SetEnabled(on));
     }
 
+    /// Waits for the commands sent so far, then for one look at the projects waiting on Godot.
     #[cfg(test)]
     pub fn flush(&self) {
         let (tx, rx) = mpsc::channel();
@@ -40,35 +44,48 @@ impl Handle {
     }
 }
 
+type Check = Box<dyn Fn(&Path) -> bool + Send>;
+
 pub fn spawn(data: PathBuf) -> Handle {
-    spawn_with(data, Box::new(godot::ready))
+    spawn_with(data, Box::new(godot::ready), Box::new(crate::platform::godot_holds))
 }
 
-fn spawn_with(data: PathBuf, ready_check: Box<dyn Fn(&Path) -> bool + Send>) -> Handle {
+fn spawn_with(data: PathBuf, ready_check: Check, busy: Check) -> Handle {
     let (tx, rx) = mpsc::channel();
-    let _ = thread::Builder::new().name("godot-addon".into()).spawn(move || run(data, rx, ready_check));
+    let _ = thread::Builder::new().name("godot-addon".into()).spawn(move || run(data, rx, ready_check, busy));
     Handle { tx }
 }
 
+/// Godot keeps the project settings it loaded and saves them back over project.godot (it does once right after it
+/// opens a project), so a project seen in Godot waits until no Godot has it open before Kairos changes it.
 struct Worker {
     data: PathBuf,
     on: bool,
     handled: HashSet<PathBuf>,
+    waiting: Vec<PathBuf>,
+    failed: HashMap<PathBuf, Instant>,
+    removing: bool,
     not_ready_at: Option<Instant>,
-    ready_check: Box<dyn Fn(&Path) -> bool + Send>,
+    ready_check: Check,
+    busy: Check,
 }
 
 impl Worker {
-    fn new(data: PathBuf, ready_check: Box<dyn Fn(&Path) -> bool + Send>) -> Self {
+    fn new(data: PathBuf, ready_check: Check, busy: Check) -> Self {
         let on = godot::enabled(&data);
-        if !on && !godot::load(&data).is_empty() {
-            let _ = godot::remove_all(&data);
-        }
-        Self { data, on, handled: HashSet::new(), not_ready_at: None, ready_check }
+        let removing = !on && !godot::load(&data).is_empty();
+        Self { data, on, handled: HashSet::new(), waiting: Vec::new(), failed: HashMap::new(), removing, not_ready_at: None, ready_check, busy }
+    }
+
+    fn pending(&self) -> bool {
+        self.removing || (self.on && !self.waiting.is_empty())
     }
 
     fn saw(&mut self, dir: PathBuf) {
-        if !self.on || self.handled.contains(&dir) {
+        if !self.on || self.handled.contains(&dir) || self.waiting.contains(&dir) {
+            return;
+        }
+        if self.failed.get(&dir).is_some_and(|at| at.elapsed() < FAILED_RETRY) {
             return;
         }
         if self.not_ready_at.is_some_and(|at| at.elapsed() < READY_RETRY) {
@@ -79,6 +96,26 @@ impl Worker {
             return;
         }
         self.not_ready_at = None;
+        self.waiting.push(dir);
+    }
+
+    fn tick(&mut self) {
+        if self.removing {
+            self.remove();
+        }
+        if !self.on {
+            return;
+        }
+        for dir in std::mem::take(&mut self.waiting) {
+            if (self.busy)(&dir) {
+                self.waiting.push(dir);
+            } else {
+                self.add(dir);
+            }
+        }
+    }
+
+    fn add(&mut self, dir: PathBuf) {
         match godot::ensure_addon(&self.data, &dir) {
             Ok(Outcome::Added) => {
                 diag!("kairosd: added Godot Super-Wakatime to {} (starts next time Godot opens it)", dir.display());
@@ -91,10 +128,29 @@ impl Worker {
                 diag!("kairosd: skipped {} (project.godot is not a Godot 4 config Kairos can edit safely)", dir.display());
                 self.handled.insert(dir);
             }
+            Ok(Outcome::OldGodot) => {
+                diag!("kairosd: skipped {} (Godot Super-Wakatime needs Godot 4.3 or newer)", dir.display());
+                self.handled.insert(dir);
+            }
             Ok(Outcome::Skipped) => {}
             Err(e) => {
                 diag!("kairosd: could not add Godot Super-Wakatime to {}: {e:#}", dir.display());
-                self.handled.insert(dir);
+                self.failed.insert(dir, Instant::now());
+            }
+        }
+    }
+
+    fn remove(&mut self) {
+        let busy = &self.busy;
+        match godot::remove_all(&self.data, |p| busy(p)) {
+            Removed::All => {
+                self.removing = false;
+                diag!("kairosd: removed Godot Super-Wakatime from projects Kairos added it to (setting turned off)");
+            }
+            Removed::Busy => self.removing = true,
+            Removed::Failed => {
+                self.removing = false;
+                diag!("kairosd: could not remove Godot Super-Wakatime from every project Kairos added it to");
             }
         }
     }
@@ -104,32 +160,54 @@ impl Worker {
         if !on {
             self.on = false;
             self.handled.clear();
+            self.waiting.clear();
+            self.failed.clear();
             self.not_ready_at = None;
             if !godot::load(&self.data).is_empty() {
-                if godot::remove_all(&self.data) {
-                    diag!("kairosd: removed Godot Super-Wakatime from projects Kairos added it to (setting turned off)");
-                } else {
-                    diag!("kairosd: could not remove Godot Super-Wakatime from every project Kairos added it to");
-                }
+                self.remove();
             }
         } else if !self.on {
             self.on = true;
+            self.removing = false;
             self.handled.clear();
+            self.failed.clear();
             self.not_ready_at = None;
         }
     }
 }
 
-fn run(data: PathBuf, rx: Receiver<Cmd>, ready_check: Box<dyn Fn(&Path) -> bool + Send>) {
-    let mut worker = Worker::new(data, ready_check);
-    while let Ok(cmd) = rx.recv() {
+fn run(data: PathBuf, rx: Receiver<Cmd>, ready_check: Check, busy: Check) {
+    let mut worker = Worker::new(data, ready_check, busy);
+    worker.tick();
+    let mut last_tick = Instant::now();
+    loop {
+        let cmd = if worker.pending() {
+            match rx.recv_timeout(TICK.saturating_sub(last_tick.elapsed())) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => return,
+            }
+        };
         match cmd {
-            Cmd::Saw(dir) => worker.saw(dir),
-            Cmd::SetEnabled(on) => worker.set_enabled(on),
+            Some(Cmd::Saw(dir)) => worker.saw(dir),
+            Some(Cmd::SetEnabled(on)) => worker.set_enabled(on),
             #[cfg(test)]
-            Cmd::Sync(done) => {
+            Some(Cmd::Sync(done)) => {
+                worker.tick();
+                last_tick = Instant::now();
                 let _ = done.send(());
             }
+            None => {}
+        }
+        // Godot in front sends a sighting every few seconds, so the look can't wait for a quiet channel.
+        if worker.pending() && last_tick.elapsed() >= TICK {
+            worker.tick();
+            last_tick = Instant::now();
         }
     }
 }
@@ -137,10 +215,12 @@ fn run(data: PathBuf, rx: Receiver<Cmd>, ready_check: Box<dyn Fn(&Path) -> bool 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     use super::*;
 
-    const PROJECT: &str = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\n";
+    const PROJECT: &str = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\nconfig/features=PackedStringArray(\"4.5\")\n";
 
     struct Temp(PathBuf);
 
@@ -173,7 +253,7 @@ mod tests {
         fs::create_dir_all(manual.join("addons").join(godot::ADDON_DIR)).unwrap();
         fs::write(manual.join("addons").join(godot::ADDON_DIR).join("plugin.cfg"), "mine").unwrap();
 
-        let h = spawn_with(data.clone(), Box::new(|_| true));
+        let h = spawn_with(data.clone(), Box::new(|_| true), Box::new(|_| false));
         assert!(godot::enabled(&data), "default is on");
 
         h.saw(managed.clone());
@@ -201,5 +281,40 @@ mod tests {
         assert!(godot::enabled(&data));
         assert!(managed.join("addons").join(godot::ADDON_DIR).is_dir());
         assert!(fs::read_to_string(managed.join("project.godot")).unwrap().contains(godot::PLUGIN_CFG));
+    }
+
+    #[test]
+    fn a_project_godot_has_open_waits_until_godot_lets_it_go() {
+        let t = Temp::new("open");
+        let data = t.0.join("data");
+        let game = t.0.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("project.godot"), PROJECT).unwrap();
+        let open = Arc::new(AtomicBool::new(true));
+        let held = open.clone();
+        let h = spawn_with(data.clone(), Box::new(|_| true), Box::new(move |_| held.load(Ordering::SeqCst)));
+
+        h.saw(game.clone());
+        h.flush();
+        assert!(!game.join("addons").exists());
+        assert_eq!(fs::read_to_string(game.join("project.godot")).unwrap(), PROJECT);
+
+        open.store(false, Ordering::SeqCst);
+        h.flush();
+        assert!(game.join("addons").join(godot::ADDON_DIR).is_dir());
+        assert!(fs::read_to_string(game.join("project.godot")).unwrap().contains(godot::PLUGIN_CFG));
+
+        // Turned off while Godot has it open again: the addon stays until Godot closes it.
+        open.store(true, Ordering::SeqCst);
+        h.set_enabled(false);
+        h.flush();
+        assert!(game.join("addons").join(godot::ADDON_DIR).is_dir());
+        assert_eq!(godot::load(&data).len(), 1);
+
+        open.store(false, Ordering::SeqCst);
+        h.flush();
+        assert!(!game.join("addons").exists());
+        assert_eq!(fs::read_to_string(game.join("project.godot")).unwrap(), PROJECT);
+        assert!(godot::load(&data).is_empty());
     }
 }

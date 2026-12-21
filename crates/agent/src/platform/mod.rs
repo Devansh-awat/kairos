@@ -20,13 +20,13 @@ mod windows_capture;
 
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use linux::{capture, classify, pointer, pointer_every, process_cwd, spawn};
+pub use linux::{capture, classify, godot_holds, pointer, pointer_every, process_cwd, spawn};
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
-pub use macos::{classify, process_cwd, spawn};
+pub use macos::{classify, godot_holds, process_cwd, spawn};
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use windows::{classify, process_cwd, spawn};
+pub use windows::{classify, godot_holds, process_cwd, spawn};
 #[cfg(windows)]
 pub use windows_capture::{capture, pointer, pointer_every};
 

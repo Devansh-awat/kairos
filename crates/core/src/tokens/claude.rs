@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::{keep, tail_since, unix, Counts, Reader, Use};
-use crate::sources::claude::{log_folder_name, skip, started_name};
+use crate::sources::claude::{filed_under, skip, started_name};
 use crate::sources::Tail;
 
 #[derive(Deserialize)]
@@ -46,9 +46,7 @@ impl Claude {
 
 // Claude Code files a session under the folder it was started in, while a log's cwd follows the agent's `cd`.
 fn started_in(log: &Path, cwd: PathBuf) -> PathBuf {
-    let started = started_name(log);
-    let at = cwd.ancestors().find(|a| started.as_deref().is_some_and(|s| log_folder_name(a) == s)).map(Path::to_path_buf);
-    at.unwrap_or(cwd)
+    filed_under(started_name(log).as_deref(), &cwd, None)
 }
 
 fn reply(log: &Path, line: &str, since: f64) -> Option<Use> {
@@ -105,11 +103,17 @@ mod tests {
     #[test]
     fn one_reply_written_per_block_and_copied_into_a_resumed_session_is_one_key() {
         let root = dir("claude-copies");
+        // Started in a project (a folder with .git); the agent works in sub, under it.
+        let project = root.join("w-p");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        let cwd = serde_json::to_string(&project.join("sub")).unwrap();
+        let line = |id, req, ts, out| line(id, req, ts, out).replace("\"/w/p/sub\"", &cwd);
+        let logs = root.join("logs").join(crate::sources::claude::log_folder_name(&project));
         let a = line("msg_1", "req_1", "2026-11-26T14:09:12.358Z", 258);
-        write(&root.join("-w-p/s1.jsonl"), &format!("{a}{a}{}", line("msg_2", "req_2", "2026-11-26T14:10:00Z", 40)));
-        write(&root.join("-w-p/s2.jsonl"), &a);
-        write(&root.join("-w-p/s1/subagents/agent-x.jsonl"), &line("msg_3", "req_3", "2026-11-26T14:11:00Z", 5));
-        let mut r = Claude::new(vec![root.clone()]);
+        write(&logs.join("s1.jsonl"), &format!("{a}{a}{}", line("msg_2", "req_2", "2026-11-26T14:10:00Z", 40)));
+        write(&logs.join("s2.jsonl"), &a);
+        write(&logs.join("s1/subagents/agent-x.jsonl"), &line("msg_3", "req_3", "2026-11-26T14:11:00Z", 5));
+        let mut r = Claude::new(vec![root.join("logs")]);
         let mut got = r.read(SINCE);
         got.sort_by(|a, b| a.key.cmp(&b.key));
         let keys: Vec<&str> = got.iter().map(|u| u.key.as_str()).collect();
@@ -117,7 +121,7 @@ mod tests {
         assert_eq!(got[0].n, Counts { input: 2, output: 258, cache_read: 106621, cache_write: 372 });
         assert_eq!((got[0].harness, got[0].model.as_str()), ("claude-code", "claude-opus-5-5"));
         assert_eq!(got[0].ts, 1_795_702_152.358);
-        assert_eq!(got[0].cwd.as_deref(), Some(Path::new("/w/p")), "the folder the log is filed under, not where the agent cd'd");
+        assert_eq!(got[0].cwd.as_deref(), Some(project.as_path()), "the folder the log is filed under, not where the agent cd'd");
         let _ = fs::remove_dir_all(&root);
     }
 

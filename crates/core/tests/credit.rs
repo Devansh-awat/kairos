@@ -2207,3 +2207,23 @@ fn v14_sessions_keep_their_own_budgets_and_a_reply_long_after_the_last_one_keeps
     assert_eq!(after(&credit_v14(&events)), after(&credit_v13(&events)));
     assert!(after(&credit_v14(&events)) > 0.0);
 }
+
+#[test]
+fn a_session_started_in_home_earns_under_the_folder_the_agent_moved_to() {
+    // Claude in an agent terminal sitting in ~, which has no project; the prompt is typed once it works in ~/app, and its
+    // turns are filed there (the start folder has no project) rather than under ~.
+    let filed = |project: Option<&str>| {
+        let mut events = in_an_agent_terminal(0.0, None, 100);
+        for e in &mut events {
+            if matches!(e.kind, Kind::Prompt { .. } | Kind::ReplyDone { .. }) {
+                e.project = project.map(str::to_string);
+            }
+        }
+        credit_v16(&events)
+    };
+    let (under_home, under_app) = (filed(None), filed(Some("o/app")));
+    let both = |c: &[Credit], p| (secs_by(c, CreditClass::Typing, p), secs_by(c, CreditClass::Reading, p));
+    assert_eq!(both(&under_home, None), (60.0, 180.0));
+    assert_eq!(both(&under_app, Some("o/app")), (60.0, 180.0), "the same typing and reading, now with a project");
+    assert_eq!(both(&under_app, None), (0.0, 0.0));
+}

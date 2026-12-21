@@ -5,9 +5,11 @@ use serde_json::{json, Map, Value};
 
 use super::claude_history::History;
 use super::t3code::{woke_thread, T3Code};
+use super::wsl::windows_path;
 use super::{string_words, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind, Permissions};
 use crate::parse::{timestamp, unwrap_pastes, user_line, UserLine};
+use crate::project::project_of;
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
@@ -96,6 +98,19 @@ pub(crate) fn started_name(log: &Path) -> Option<String> {
     log.parent()?.file_name()?.to_str().map(str::to_string)
 }
 
+/// The folder a turn is filed under. A log's cwd follows the agent's `cd`, while the window it was typed in stays where
+/// the session started, and Claude Code names the log's folder after that start folder: turns are filed there while the
+/// cwd is inside it. Not when the start folder has no project (a home, ~/Projects, the Desktop): a terminal there shows
+/// none and fits any turn, so the folder the agent moved to names it. `distro` is the WSL distro a log's Linux folders are in.
+pub(crate) fn filed_under(started: Option<&str>, cwd: &Path, distro: Option<&Path>) -> PathBuf {
+    let start = cwd.ancestors().find(|a| started.is_some_and(|s| log_folder_name(a) == s));
+    let has_project = |folder: &Path| match distro {
+        Some(root) => windows_path(root, &folder.to_string_lossy()).is_some_and(|f| project_of(&f).is_some()),
+        None => project_of(folder).is_some(),
+    };
+    start.filter(|s| has_project(s)).unwrap_or(cwd).to_path_buf()
+}
+
 // How Claude Code names a folder's log folder: every UTF-16 unit that isn't an ASCII letter or digit becomes a dash.
 pub(crate) fn log_folder_name(folder: &Path) -> String {
     folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { "-".repeat(c.len_utf16()) }).collect()
@@ -107,6 +122,7 @@ struct Turn {
     cwd: Option<PathBuf>,
     folder: Option<PathBuf>,
     started: Option<String>,
+    distro: Option<PathBuf>,
     armed: bool,
     open: bool,
     last_ts: f64,
@@ -161,12 +177,8 @@ impl Turn {
         }
     }
 
-    // A log's cwd follows the agent's `cd`, while the window it was typed in stays where it was started. Claude Code names
-    // the log's folder after that start folder, so turns are filed there when the cwd is inside it.
     fn start(&self) -> Option<PathBuf> {
-        let cwd = self.cwd.as_ref()?;
-        let start = cwd.ancestors().find(|a| self.started.as_deref().is_some_and(|s| log_folder_name(a) == s));
-        Some(start.unwrap_or(cwd).to_path_buf())
+        Some(filed_under(self.started.as_deref(), self.cwd.as_ref()?, self.distro.as_deref()))
     }
 
     // An open turn that keeps what belongs to the log rather than the turn.
@@ -176,6 +188,7 @@ impl Turn {
             cwd: self.cwd.take(),
             folder: self.folder.take(),
             started: self.started.take(),
+            distro: self.distro.take(),
             commands: std::mem::take(&mut self.commands),
             restoring: std::mem::take(&mut self.restoring),
             asks: std::mem::take(&mut self.asks),
@@ -238,6 +251,7 @@ pub struct Claude {
     history: History,
     t3: T3Code,
     seen: Seen,
+    distro: Option<PathBuf>,
     // Set by `start_at`: the first poll reads whole files, of which only what's newer is reported.
     cut: Option<f64>,
 }
@@ -247,7 +261,11 @@ impl Claude {
         Claude::with_t3(roots, T3Code::new(super::t3code::default_dbs()))
     }
 
-    /// Claude Code inside WSL: T3 Code on Windows starts its sessions on Windows.
+    /// Claude Code inside the WSL distro at `distro`: T3 Code on Windows starts its sessions on Windows.
+    pub fn in_wsl(roots: Vec<PathBuf>, distro: PathBuf) -> Claude {
+        Claude { distro: Some(distro), ..Claude::without_t3(roots) }
+    }
+
     pub fn without_t3(roots: Vec<PathBuf>) -> Claude {
         Claude::with_t3(roots, T3Code::new(Vec::new()))
     }
@@ -260,13 +278,14 @@ impl Claude {
             held: HashMap::new(),
             t3,
             seen: Seen::default(),
+            distro: None,
             cut: None,
         }
     }
 
     fn poll_at(&mut self, now: f64) -> Vec<Found> {
         let mut out = Vec::new();
-        let (turns, held, t3, seen) = (&mut self.turns, &mut self.held, &mut self.t3, &mut self.seen);
+        let (turns, held, t3, seen, distro) = (&mut self.turns, &mut self.held, &mut self.t3, &mut self.seen, &self.distro);
         self.tail.poll(|path, line| {
             let Ok(e) = serde_json::from_str::<Value>(line) else { return };
             // `/branch` copies a session's lines into a new one, each saying what it was forked from. Skipping them
@@ -274,7 +293,7 @@ impl Claude {
             if e.get("forkedFrom").is_some() {
                 return;
             }
-            let turn = turns.entry(path.to_path_buf()).or_insert_with(|| Turn::new(path));
+            let turn = turns.entry(path.to_path_buf()).or_insert_with(|| Turn { distro: distro.clone(), ..Turn::new(path) });
             if let Some(lines) = held.get_mut(path) {
                 lines.push_back(e);
             } else if sdk_prompt(turn, &e).is_some() {
@@ -287,9 +306,9 @@ impl Claude {
         self.held.retain(|p, _| p.exists());
         // After the transcripts, so a prompt just read finds its history line.
         self.history.refresh();
-        let (turns, history, t3, seen) = (&mut self.turns, &self.history, &mut self.t3, &mut self.seen);
+        let (turns, history, t3, seen, distro) = (&mut self.turns, &self.history, &mut self.t3, &mut self.seen, &self.distro);
         for (path, lines) in &mut self.held {
-            let turn = turns.entry(path.clone()).or_insert_with(|| Turn::new(path));
+            let turn = turns.entry(path.clone()).or_insert_with(|| Turn { distro: distro.clone(), ..Turn::new(path) });
             while let Some(e) = lines.pop_front() {
                 let typed = match sdk_prompt(turn, &e) {
                     Some((session, ts)) => match history.typed(session, ts) {
@@ -748,7 +767,7 @@ impl Source for Claude {
         }
         for (p, t) in state.get("turns").and_then(Value::as_object).into_iter().flatten() {
             let path = PathBuf::from(p);
-            let turn = Turn::load(&path, t);
+            let turn = Turn { distro: self.distro.clone(), ..Turn::load(&path, t) };
             self.turns.insert(path, turn);
         }
     }
@@ -1092,26 +1111,80 @@ mod tests {
 
     #[test]
     fn turns_stay_in_the_folder_the_session_started_in_after_a_cd() {
+        // The session started in a project (a folder with .git) and the agent moved into p in it.
         let dir = std::env::temp_dir().join(format!("kairos-claude-started-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("-w")).unwrap();
-        let f = dir.join("-w/s1.jsonl");
+        let w = dir.join("w");
+        std::fs::create_dir_all(w.join(".git")).unwrap();
+        std::fs::create_dir_all(w.join("p")).unwrap();
+        let logs = dir.join("logs").join(log_folder_name(&w));
+        std::fs::create_dir_all(&logs).unwrap();
+        let f = logs.join("s1.jsonl");
         std::fs::write(&f, "").unwrap();
-        let mut src = Claude::new(vec![dir.clone()]);
+        let mut src = Claude::new(vec![dir.join("logs")]);
         assert!(src.poll().is_empty());
-        let commit = bash("b1", "git commit -m x");
-        let done = bash_result("b1", "[main abc1234] x\n", false);
+        let json = |p: &Path| serde_json::to_string(p).unwrap();
+        let prompt = P.replace("\"/w/p\"", &json(&w.join("p")));
+        let commit = bash("b1", "git commit -m x").replace("\"/w/p\"", &json(&w.join("p")));
+        let done = bash_result("b1", "[main abc1234] x\n", false).replace("\"/w/p\"", &json(&w.join("p")));
+        let reply = DONE.replace("\"/w/p\"", &json(&w.join("p")));
         let outside = P.replace("/w/p", "/x/y").replace("10:00:00", "10:05:00");
-        std::fs::write(&f, format!("{P}\n{commit}\n{done}\n{DONE}\n{outside}\n")).unwrap();
+        std::fs::write(&f, format!("{prompt}\n{commit}\n{done}\n{reply}\n{outside}\n")).unwrap();
         let out = src.poll();
         let at: Vec<(&str, Option<&Path>)> = out.iter().map(|f| (f.kind.name(), f.cwd.as_deref())).collect();
-        let (w, p, y) = (Some(Path::new("/w")), Some(Path::new("/w/p")), Some(Path::new("/x/y")));
+        let (p, y) = (w.join("p"), Path::new("/x/y"));
+        let (w, p, y) = (Some(w.as_path()), Some(p.as_path()), Some(y));
         assert_eq!(at, [("prompt", w), ("agent_start", w), ("agent_commit", p), ("reply_done", w), ("prompt", y)]);
         let _ = std::fs::remove_dir_all(&dir);
 
+        let p = Some(Path::new("/w/p"));
         assert_eq!(run(&[P])[0].cwd.as_deref(), p, "no log folder name, the cwd as before");
+
+        let dir = std::env::temp_dir().join(format!("kairos-claude-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("-home-ada")).unwrap();
+        let f = dir.join("-home-ada/s1.jsonl");
+        std::fs::write(&f, "").unwrap();
+        let mut src = Claude::new(vec![dir.clone()]);
+        assert!(src.poll().is_empty());
+        let in_home = P.replace("/w/p", "/home/ada");
+        let in_repo = P.replace("/w/p", "/home/ada/app/src").replace("10:00:00", "10:05:00");
+        std::fs::write(&f, format!("{in_home}\n{DONE}\n{in_repo}\n")).unwrap();
+        let prompts: Vec<_> = src.poll().into_iter().filter(|f| f.kind.name() == "prompt").map(|f| f.cwd).collect();
+        assert_eq!(prompts, [Some(PathBuf::from("/home/ada")), Some(PathBuf::from("/home/ada/app/src"))], "a start folder with no project doesn't hold turns");
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(log_folder_name(Path::new("/home/cool/Documents/active/obayy.dev")), "-home-cool-Documents-active-obayy-dev");
         assert_eq!(log_folder_name(Path::new("/w/001 Voice é😀")), "-w-001-Voice----");
+    }
+
+    #[test]
+    fn a_wsl_session_is_filed_by_the_projects_in_its_distro() {
+        let dir = std::env::temp_dir().join(format!("kairos-claude-wsl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let distro = dir.join("Ubuntu");
+        for repo in ["/home/ada/app", "/home/ada/app/vendor/lib"] {
+            std::fs::create_dir_all(windows_path(&distro, repo).unwrap().join(".git")).unwrap();
+        }
+        let filed = |started: &str, cwd: &str| {
+            let logs = dir.join("logs").join(log_folder_name(Path::new(started)));
+            std::fs::create_dir_all(&logs).unwrap();
+            let f = logs.join("s1.jsonl");
+            std::fs::write(&f, "").unwrap();
+            let mut src = Claude::in_wsl(vec![dir.join("logs")], distro.clone());
+            assert!(src.poll().is_empty());
+            std::fs::write(&f, format!("{}\n", P.replace("/w/p", cwd))).unwrap();
+            let first = src.poll().remove(0).cwd;
+            let saved = src.state();
+            let mut again = Claude::in_wsl(vec![dir.join("logs")], distro.clone());
+            again.restore(&saved);
+            std::fs::write(&f, format!("{}\n{}\n", P.replace("/w/p", cwd), DONE.replace("/w/p", cwd))).unwrap();
+            assert_eq!(again.poll().remove(0).cwd, first, "the same after a restart");
+            std::fs::remove_file(&f).unwrap();
+            first
+        };
+        assert_eq!(filed("/home/ada/app", "/home/ada/app/vendor/lib"), Some(PathBuf::from("/home/ada/app")), "the window shows app");
+        assert_eq!(filed("/home/ada", "/home/ada/app/src"), Some(PathBuf::from("/home/ada/app/src")), "a home has no project");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

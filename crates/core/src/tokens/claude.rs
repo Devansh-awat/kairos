@@ -46,7 +46,7 @@ impl Claude {
 
 // Claude Code files a session under the folder it was started in, while a log's cwd follows the agent's `cd`.
 fn started_in(log: &Path, cwd: PathBuf) -> PathBuf {
-    filed_under(started_name(log).as_deref(), &cwd)
+    filed_under(started_name(log).as_deref(), &cwd, None)
 }
 
 fn reply(log: &Path, line: &str, since: f64) -> Option<Use> {

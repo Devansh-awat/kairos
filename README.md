@@ -62,13 +62,15 @@ Kairos is built by privacy nerds, so we care a lot about keeping your stuff on y
 - `kairos pause [30m|1h|2h|tomorrow]` / `kairos resume` pauses and resumes tracking anytime.
 - `kairos uninstall` removes Kairos (and only the plugins it installed) while keeping your local data.
 
-## Working on another machine over ssh or mosh
+## Agents on a server
 
-Agents running on a Linux server you reach with plain `ssh` or `mosh` from a terminal on this computer count too, in tmux or not: Claude Code, Codex, Antigravity, OpenCode and Kilo. This computer still decides when you're working (the window in front, your keyboard and mouse). While a terminal's ssh or mosh is connected to the server, kairosd asks the server, in the background, which programs that login runs: it finds the login by ssh's port or mosh's, or, behind a router or a shared ssh connection, by the terminal you typed in last. Every few seconds it also copies over ssh the new lines of the agents' logs, the changed blocks of OpenCode's and Kilo's databases, and each repo's `.git/config` (for project names). No network drive is mounted, so a server that goes away never hangs anything or puts up a dialog, and logs untouched for three days are emptied from the copy.
+Run Claude Code, Codex, Antigravity, OpenCode or Kilo on a Linux server over `ssh` or `mosh`? Add the server once, from the device you sit at:
 
-Run `kairos remote add HOST` (needs a key that signs in without a password prompt). It lists the server in `remotes.json` and offers to stop Kairos on the server (it would count the same agent time again). Neither the server nor your shell needs any other setup. `kairos remote remove HOST` undoes it.
+```sh
+kairos remote add HOST
+```
 
-Nothing new leaves your computer: what the server reports is only used to class the window and read the logs, like the processes and logs kairosd reads here.
+You need an ssh key that signs in without asking for a password. Kairos copies the agents' logs over ssh to your device, and what's sent to Kairos stays the same as for agents you run locally. `kairos remote remove HOST` undoes it and deletes the copy.
 
 ## Self-hosting
 

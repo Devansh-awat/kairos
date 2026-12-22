@@ -10,6 +10,7 @@ use kairos_core::project::{own_folder, project_from_files, project_of, tool_fold
 use kairos_core::sources::wsl::{distro_root, windows_path};
 use kairos_core::sources::{antigravity, opencode, t3code};
 
+use crate::remote::{self, Answer};
 use crate::wsl::{self, Distros};
 
 const TERMINALS: &[&str] = &[
@@ -410,16 +411,16 @@ pub trait Procs {
         None
     }
     /// The session on a machine in remotes.json that the process (ssh or mosh-client) shows.
-    fn session(&self, pid: u32) -> Option<crate::remote::Session> {
-        let name = self.name(pid);
-        if name != "ssh" && name != "mosh-client" {
-            return None;
-        }
-        crate::remote::session(&name, &self.cmdline(pid), self.local_port(pid))
+    fn session(&self, pid: u32) -> Option<remote::Session> {
+        remote::session(self, pid)
     }
     /// What the session shows, as its machine last answered.
-    fn remote(&self, s: &crate::remote::Session) -> Option<crate::remote::Shown> {
-        crate::remote::shown(s)
+    fn remote(&self, s: &remote::Session) -> Answer {
+        remote::shown(s)
+    }
+    /// The ssh-agent in the process's environment, where the system can tell.
+    fn agent_socket(&self, _pid: u32) -> Option<String> {
+        None
     }
     /// Whether the last keystroke went to the terminal device, where the system can tell.
     #[cfg(unix)]
@@ -692,12 +693,15 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         return (Class::AgentTerminal, project);
     }
     // ssh or mosh-client connected to a machine in remotes.json shows a session there: classed by what it runs there, and
-    // Other while the machine hasn't answered, never by the local folder ssh was started in.
-    if let Some(s) = desc.iter().find_map(|&(c, _)| p.session(c)) {
-        return match p.remote(&s) {
-            Some(shown) => classify_terminal(&shown, crate::remote::ROOT, false, "", g),
-            None => (Class::Other, None),
-        };
+    // Other while the machine hasn't answered, never by the local folder ssh was started in. Of several (tabs) it's an
+    // agent's, as with several here.
+    let sessions = desc.iter().filter_map(|&(c, _)| match p.remote(&p.session(c)?) {
+        Answer::Elsewhere => None,
+        Answer::Waiting => Some((Class::Other, None)),
+        Answer::Shows(there) => Some(classify_terminal(&there, remote::ROOT, false, "", g)),
+    });
+    if let Some(got) = sessions.max_by_key(|(class, project)| (*class == Class::AgentTerminal, project.is_some())) {
+        return got;
     }
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
